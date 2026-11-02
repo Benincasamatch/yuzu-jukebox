@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"regexp"
 	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/youwenqwq/yuzu-jukebox/internal/provider"
@@ -13,15 +14,51 @@ import (
 
 // ---------- 歌单导入（provider.PlaylistImporter） ----------
 
-var songlistIDRe = regexp.MustCompile(`(\d+)`)
+var (
+	songlistBareIDRe = regexp.MustCompile(`^\d+$`)
+	songlistPathIDRe = regexp.MustCompile(`(?i)(?:^|/)playlist/(\d+)(?:\.html)?(?:/|$)`)
+)
+
+// parseSonglistID extracts the playlist id only from supported QQ playlist
+// references. In particular, it must not treat digits in a hostname (for
+// example the "2" in i2.y.qq.com) as the playlist id.
+func parseSonglistID(raw string) (string, error) {
+	ref := strings.TrimSpace(raw)
+	if songlistBareIDRe.MatchString(ref) {
+		return ref, nil
+	}
+
+	u, err := url.Parse(ref)
+	if err != nil {
+		return "", fmt.Errorf("parse qq playlist ref %q: %w", raw, err)
+	}
+	for key, values := range u.Query() {
+		normalizedKey := strings.ToLower(strings.ReplaceAll(key, "_", ""))
+		if normalizedKey != "id" && normalizedKey != "disstid" && normalizedKey != "playlistid" {
+			continue
+		}
+		for _, value := range values {
+			if songlistBareIDRe.MatchString(value) {
+				return value, nil
+			}
+		}
+	}
+	if match := songlistPathIDRe.FindStringSubmatch(u.Path); len(match) == 2 {
+		return match[1], nil
+	}
+	if match := songlistPathIDRe.FindStringSubmatch(u.Fragment); len(match) == 2 {
+		return match[1], nil
+	}
+	return "", fmt.Errorf("qq playlist id not found in %q", raw)
+}
 
 // ImportPlaylist 拉取 QQ 歌单全量曲目及封面。接受裸 id 或完整 URL
 // （如 https://y.qq.com/n/ryqq/playlist/1234567890）。
 // 用 /songlist/{id}/detail 分页（hasmore 驱动，按 mid 去重）。
 func (p *Provider) ImportPlaylist(ctx context.Context, playlistID string) (string, string, []provider.Track, error) {
-	m := songlistIDRe.FindString(playlistID)
-	if m == "" {
-		return "", "", nil, fmt.Errorf("qq playlist id not found in %q", playlistID)
+	m, err := parseSonglistID(playlistID)
+	if err != nil {
+		return "", "", nil, err
 	}
 	const perPage = 100
 	var name, cover string

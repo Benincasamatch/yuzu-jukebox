@@ -711,7 +711,6 @@ func (s *Store) PlayStats(ctx context.Context, roomID string, limit int) ([]Trac
 	return out, rows.Err()
 }
 
-
 // RoomPrefetchHorizon 返回所有房间从队列游标起前 depth 条曲目的 track_ref，按紧迫度
 // 升序去重（越靠近正在播放的位置越紧迫）。room_queue 的队首就是游标：房间在播时是
 // 当前曲目本身，空闲时是下一首要放的。
@@ -791,27 +790,39 @@ func (s *Store) SaveSessionWithActorSource(
 	source SessionSource,
 	expiresAt int64,
 ) error {
+	return s.SaveSessionWithActorSourceTTL(ctx, token, identityJSON, source, expiresAt, 0)
+}
+
+// SaveSessionWithActorSourceTTL also records the original sliding lifetime so
+// another server can renew the session without changing its expiry policy.
+func (s *Store) SaveSessionWithActorSourceTTL(
+	ctx context.Context,
+	token, identityJSON string,
+	source SessionSource,
+	expiresAt, renewalTTLMS int64,
+) error {
 	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO sessions
 			(token, identity_json, expires_at, integration_id,
-			 integration_adapter_id, integration_scope_type, integration_scope_id)
-		 VALUES (?, ?, ?, ?, ?, ?, ?)
+			 integration_adapter_id, integration_scope_type, integration_scope_id, renewal_ttl_ms)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(token) DO UPDATE SET
 			identity_json = excluded.identity_json,
 			expires_at = excluded.expires_at,
 			integration_id = excluded.integration_id,
 			integration_adapter_id = excluded.integration_adapter_id,
 			integration_scope_type = excluded.integration_scope_type,
-			integration_scope_id = excluded.integration_scope_id`,
+			integration_scope_id = excluded.integration_scope_id,
+			renewal_ttl_ms = excluded.renewal_ttl_ms`,
 		token, identityJSON, expiresAt, source.IntegrationID,
-		source.AdapterID, source.ScopeType, source.ScopeID)
+		source.AdapterID, source.ScopeType, source.ScopeID, renewalTTLMS)
 	return err
 }
 
 // UpdateSessionExpiry advances a session's persisted expiry without rewriting
 // its identity snapshot or Integration source.
 func (s *Store) UpdateSessionExpiry(ctx context.Context, token string, expiresAt int64) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE sessions SET expires_at = ? WHERE token = ?`, expiresAt, token)
+	_, err := s.db.ExecContext(ctx, `UPDATE sessions SET expires_at = MAX(expires_at, ?) WHERE token = ?`, expiresAt, token)
 	return err
 }
 
@@ -824,6 +835,21 @@ type SessionRow struct {
 	ScopeType     string
 	ScopeID       string
 	ExpiresAt     int64
+	RenewalTTLMS  int64
+}
+
+// GetSession loads a currently valid token digest from the shared store.
+func (s *Store) GetSession(ctx context.Context, token string, now int64) (SessionRow, error) {
+	var r SessionRow
+	err := s.db.QueryRowContext(ctx,
+		`SELECT token, identity_json, integration_id,
+		        integration_adapter_id, integration_scope_type, integration_scope_id,
+		        expires_at, renewal_ttl_ms
+		 FROM sessions WHERE token = ? AND expires_at > ?`, token, now).Scan(
+		&r.Token, &r.IdentityJSON, &r.IntegrationID,
+		&r.AdapterID, &r.ScopeType, &r.ScopeID, &r.ExpiresAt, &r.RenewalTTLMS,
+	)
+	return r, err
 }
 
 // LoadSessions 读出全部未过期会话（启动恢复用）。
@@ -831,7 +857,7 @@ func (s *Store) LoadSessions(ctx context.Context, now int64) ([]SessionRow, erro
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT token, identity_json, integration_id,
 		        integration_adapter_id, integration_scope_type, integration_scope_id,
-		        expires_at
+		        expires_at, renewal_ttl_ms
 		 FROM sessions WHERE expires_at > ?`, now)
 	if err != nil {
 		return nil, err
@@ -842,7 +868,7 @@ func (s *Store) LoadSessions(ctx context.Context, now int64) ([]SessionRow, erro
 		var r SessionRow
 		if err := rows.Scan(
 			&r.Token, &r.IdentityJSON, &r.IntegrationID,
-			&r.AdapterID, &r.ScopeType, &r.ScopeID, &r.ExpiresAt,
+			&r.AdapterID, &r.ScopeType, &r.ScopeID, &r.ExpiresAt, &r.RenewalTTLMS,
 		); err != nil {
 			return nil, err
 		}

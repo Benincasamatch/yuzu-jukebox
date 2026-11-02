@@ -307,7 +307,11 @@ func TestSessionPersistsExpiryBeyondThrottleThreshold(t *testing.T) {
 	digest := sessionTokenDigest(token)
 	current := manager.sessions[digest]
 	stalePersistedExpiry := current.persistedExpiresAt.Add(-25 * time.Hour)
-	if err := st.UpdateSessionExpiry(ctx, digest, stalePersistedExpiry.UnixMilli()); err != nil {
+	// Simulate an older persisted expiry directly: the production update API
+	// deliberately never moves expiry backwards across nodes.
+	if _, err := st.DB().ExecContext(ctx,
+		`UPDATE sessions SET expires_at = ? WHERE token = ?`, stalePersistedExpiry.UnixMilli(), digest,
+	); err != nil {
 		t.Fatal(err)
 	}
 	const persistedIdentity = `{"id":"persistence-sentinel"}`

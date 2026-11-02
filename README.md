@@ -16,6 +16,8 @@
 - **OIDC 登录** — 对接 Zitadel 等 IdP，角色映射到 Yuzu 权限
 - **流式缓存** — 首次播放边下边存，重放命中本地文件，LRU 自动清理
 
+服务端会在后台提前下载下一首待播曲目；空队列新增歌曲（包括电台补充）和切歌时都会触发，重启恢复时还会预下载当前曲目。未命中缓存的播放请求仍可边播边存；播放流中途停止会删除由该流下载的未完成临时文件，独立的队列预下载不受播放器断开影响。`Range: bytes=0-` 首次请求也可边播边存。其它未命中的随机 Range 请求需要先拉完整首曲目。
+
 ## 工作原理
 
 ```
@@ -63,6 +65,8 @@ go build -o bin/yuzu-cli    ./cmd/yuzu-cli
 # 启动（首次运行自动生成 config.json）
 ./bin/yuzu-server -config config.json
 ```
+
+本机部署可将 `addr` 设为 `127.0.0.1:8080`。需要限制磁盘占用时，在 `config.json` 设置 `cache_max_bytes`（缓存总容量）、`cache.max_object_bytes`（单曲上限）和 `cache_auto_prune_days`（未访问天数）；例如 2 GiB、256 MiB、7 天。管理员口令设置在同一文件的 `admin_password` 中，文件应仅由本机用户读取。
 
 编辑 `config.json` 启用 Provider：
 

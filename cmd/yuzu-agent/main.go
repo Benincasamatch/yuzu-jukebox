@@ -106,7 +106,7 @@ func session(ctx context.Context, server, playerKey string, mpv *mpvClient) erro
 	if hostname, err := os.Hostname(); err == nil && hostname != "" {
 		device = hostname
 	}
-	playerID, err := cli.PlayerHello(ctx, device, agentVersion, []string{"volume", "mute"})
+	playerID, err := cli.PlayerHello(ctx, device, agentVersion, []string{"volume", "mute", "sync_start"})
 	if err != nil {
 		return err
 	}
@@ -122,11 +122,15 @@ func session(ctx context.Context, server, playerKey string, mpv *mpvClient) erro
 
 	// 3. 状态渲染 + 周期校偏
 	var (
-		cur       client.Playback // 最近一次服务器播放状态
-		loadedRef string          // 当前已 loadfile 的 track
+		cur           client.Playback // 最近一次服务器播放状态
+		loadedRef     string          // 当前已 loadfile 的 track
+		loadedEntryID string          // 区分同一 track_ref 在队列中的重复播放
+		readyReported bool            // 当前 preparing entry 已上报 player.ready
 	)
 	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
+	readyTicker := time.NewTicker(100 * time.Millisecond)
+	defer readyTicker.Stop()
 
 	// 防抖：快速连续的 playback.changed（如管理员连切）塌缩成最后一次 apply。
 	// 否则每次 skip 都会触发一次完整的 loadfile + 探测下载 + 校偏，
@@ -134,7 +138,7 @@ func session(ctx context.Context, server, playerKey string, mpv *mpvClient) erro
 	//
 	// 前沿触发：静默期后的第一次变更立即生效——常见的单次切歌白等一个窗口
 	// 就是一个窗口的头部损失，且会挤占服务端给的起播提前量。只有窗口内
-	// 后续的变更才合并到尾部，连切仍然只落地最后一首（代价是多一次 loadfile）。
+	// 后续切到不同 entry 的变更才合并到尾部；同一 entry 的传输控制立即应用。
 	const debounceWindow = 400 * time.Millisecond
 	applyCh := make(chan client.Playback, 1)
 	startCh := make(chan struct{}, 1)
@@ -161,18 +165,20 @@ func session(ctx context.Context, server, playerKey string, mpv *mpvClient) erro
 		cur = pb
 		if pb.Current == nil {
 			loadedRef = ""
+			loadedEntryID = ""
+			readyReported = false
 			syncer.reset()
 			mpv.Stop()
 			return
 		}
 		shouldMs := pb.ShouldBeMs(cli.ServerNow())
-		leadIn := shouldMs < 0
-		if leadIn {
+		leadIn := pb.Playing && shouldMs < 0
+		if pb.Preparing || leadIn {
 			// 先暂停再装载：pause 是全局属性、跨 loadfile 保持，
 			// 否则 loadfile 与 SetPause 之间会漏出开头几毫秒。
 			mpv.SetPause(true)
 		}
-		if pb.Current.TrackRef != loadedRef {
+		if pb.Current.TrackRef != loadedRef || pb.Current.EntryID != loadedEntryID {
 			// 开播即定位到房间当前进度，避免从 0 播一秒再大跳。
 			// 提前量窗口内（leadIn）曲目尚未开始，从头装载。
 			startSec := float64(shouldMs) / 1000
@@ -184,10 +190,22 @@ func session(ctx context.Context, server, playerKey string, mpv *mpvClient) erro
 				return
 			}
 			loadedRef = pb.Current.TrackRef
-			syncer.reset()
+			loadedEntryID = pb.Current.EntryID
+			readyReported = false
+			// loadfile may return before its initial seek and buffering have
+			// settled. Require advancing samples before learning a baseline.
+			syncer.waitForSettlement()
 			mpv.SetSpeed(1.0) // 上一首可能残留变速
-			log.Printf("playing %s (%s)", pb.Current.Title, pb.Current.TrackRef)
+			log.Printf("loaded %s (%s)", pb.Current.Title, pb.Current.TrackRef)
 		}
+		if pb.Preparing {
+			// 服务端尚未启动房间时间线。保持 0 点静默预载；readyTicker 在
+			// MPV 文件与缓存都可用后上报 player.ready。
+			mpv.SetPause(true)
+			syncer.reset()
+			return
+		}
+		readyReported = false
 		if leadIn {
 			// 起播提前量（spec-v1 §2.2）：装载完成后保持暂停占住这段窗口，
 			// 到 position 0 时刻解除暂停——头部不再被装载延迟吃掉。
@@ -212,6 +230,12 @@ func session(ctx context.Context, server, playerKey string, mpv *mpvClient) erro
 		if debounce != nil {
 			debounce.Stop()
 			debounce = nil
+		}
+		// 防抖只用于快速连续切歌。同一 entry 的 pause/resume/seek，以及
+		// ready 屏障释放，都必须立即落地；否则一次暂停最多会白等 400ms。
+		if samePlaybackEntry(cur, pb) {
+			apply(pb)
+			return
 		}
 		if wait := debounceWindow - time.Since(lastApply); wait > 0 {
 			debounce = time.AfterFunc(wait, func() {
@@ -247,6 +271,8 @@ func session(ctx context.Context, server, playerKey string, mpv *mpvClient) erro
 				cancelStart()
 				cur = client.Playback{}
 				loadedRef = ""
+				loadedEntryID = ""
+				readyReported = false
 				syncer.reset()
 				mpv.Stop()
 				log.Printf("Room assignment removed")
@@ -280,88 +306,168 @@ func session(ctx context.Context, server, playerKey string, mpv *mpvClient) erro
 				break
 			}
 			mpv.SetPause(false)
-			syncer.reset()
+			syncer.waitForSettlement()
 		case <-ticker.C:
 			// 提前量窗口内曲目还没开声，不参与校偏（应播位置为负）。
 			if cur.Current != nil && cur.Playing && cur.ShouldBeMs(cli.ServerNow()) >= 0 {
 				correct(mpv, cli, cur, syncer)
 			}
+		case <-readyTicker.C:
+			if cur.Current == nil || !cur.Preparing || readyReported ||
+				cur.Current.EntryID != loadedEntryID {
+				break
+			}
+			ready, err := mpv.ReadyToPlay()
+			if err != nil || !ready {
+				break
+			}
+			if err := cli.SendPlayerReady(cur.Current.EntryID); err != nil {
+				return fmt.Errorf("report player ready: %w", err)
+			}
+			readyReported = true
+			log.Printf("ready for synchronized start: %s", cur.Current.EntryID)
 		}
 	}
 }
 
-// driftSyncer 用基线学习区分真实漂移与测量偏差。
-//
-// 背景：mpv 的 time-pos 读数 = 真实位置 - 音频输出延迟补偿（蓝牙等
-// 输出链路典型 200-300ms）。播放速率是 1:1 时，seek 生效后的第一个
-// 漂移样本就是这个偏差本身——直接学为基线，后续只纠正超出基线的
-// 变化，而不是反复拽一个恒定的读数差。
-type driftSyncer struct {
-	baseline    int64 // 已学习的测量偏差
-	hasBaseline bool  // 基线是否已建立
-	awaitSample bool  // 刚执行过 seek，下一个样本用于学习基线
+func samePlaybackEntry(current, next client.Playback) bool {
+	return current.Current != nil && next.Current != nil &&
+		current.Current.EntryID != "" && current.Current.EntryID == next.Current.EntryID
 }
 
-func (s *driftSyncer) reset() { s.hasBaseline, s.awaitSample = false, false }
+// driftSyncer 用基线学习区分真实漂移与测量偏差。
+//
+// 背景：MPV 的 audio-pts 已计入音频驱动延迟，但仍会有小幅稳定读数偏差。
+// 同步起播屏障先排除网络加载时间；首个稳定样本只允许在 150ms 内学为
+// 基线，更大的值是可闻的首播迟到，必须 seek，而不是伪装成设备延迟。
+type driftSyncer struct {
+	baseline       int64 // 已学习的测量偏差
+	hasBaseline    bool  // 基线是否已建立
+	waitingMotion  bool  // load/seek 后等待 audio-pts 稳定前进
+	hasMotionPoint bool
+	motionPosition int64
+	motionAt       time.Time
+}
+
+func (s *driftSyncer) reset() {
+	s.baseline = 0
+	s.hasBaseline = false
+	s.waitingMotion = false
+	s.hasMotionPoint = false
+	s.motionPosition = 0
+	s.motionAt = time.Time{}
+}
+
+func (s *driftSyncer) waitForSettlement() {
+	s.reset()
+	s.waitingMotion = true
+}
 
 const (
-	seekThreshold = 150 // 超过即 seek（校准后同样适用）
+	seekThreshold         = 150 // 超过即 seek（校准后同样适用）
+	uncalibratedThreshold = 150 // 未校准时也不吸收可闻的首播落后
+	motionTolerance       = 500 // 连续样本相对墙钟推进量允许的抖动
+	minMotionWindow       = 250 * time.Millisecond
 	// speedThreshold = 30  // REMOVED: 变速影响听感，不再使用。纯 seek 方案
 )
+
+type driftDecision struct {
+	seek       bool
+	targetMs   int64
+	calibrated bool
+	baseline   int64
+}
+
+// observe consumes one position sample. A load/seek is considered settled
+// only after two samples advance at roughly the authoritative playback rate.
+// Frozen buffering samples and in-flight seek samples never become a baseline.
+func (s *driftSyncer) observe(actualMs, shouldMs int64, rate float64, settled bool, now time.Time) driftDecision {
+	if !settled {
+		// Buffering or an in-flight seek invalidates the next isolated sample.
+		// Preserve an established device bias, but require advancing samples
+		// again before deciding whether a correction is necessary.
+		s.waitingMotion = true
+		s.hasMotionPoint = false
+		return driftDecision{}
+	}
+
+	if s.waitingMotion {
+		if !s.hasMotionPoint {
+			s.hasMotionPoint = true
+			s.motionPosition = actualMs
+			s.motionAt = now
+			return driftDecision{}
+		}
+
+		elapsed := now.Sub(s.motionAt)
+		if elapsed < minMotionWindow {
+			return driftDecision{}
+		}
+		expectedAdvance := int64(float64(elapsed.Milliseconds()) * rate)
+		actualAdvance := actualMs - s.motionPosition
+		s.motionPosition = actualMs
+		s.motionAt = now
+		if abs64(actualAdvance-expectedAdvance) > motionTolerance {
+			return driftDecision{}
+		}
+		s.waitingMotion = false
+		s.hasMotionPoint = false
+	}
+
+	drift := actualMs - shouldMs
+	if !s.hasBaseline {
+		if abs64(drift) > uncalibratedThreshold {
+			s.waitForSettlement()
+			return driftDecision{seek: true, targetMs: shouldMs}
+		}
+		s.baseline = drift
+		s.hasBaseline = true
+		return driftDecision{calibrated: true, baseline: drift}
+	}
+
+	corrected := drift - s.baseline
+	if abs64(corrected) <= seekThreshold {
+		return driftDecision{}
+	}
+	targetMs := shouldMs + s.baseline
+	if targetMs < 0 {
+		targetMs = 0
+	}
+	baseline := s.baseline
+	s.waitForSettlement()
+	return driftDecision{seek: true, targetMs: targetMs, baseline: baseline}
+}
+
+func abs64(v int64) int64 {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
 
 // correct 按漂移量纠正；未校准时先做一次绝对对齐再学基线。
 // 仅 seek，不调速（变速影响听感）。
 func correct(mpv *mpvClient, cli *client.Client, pb client.Playback, syncer *driftSyncer) {
-	if pb.Current == nil {
+	if pb.Current == nil || !pb.Playing {
 		return
 	}
 	shouldMs := pb.ShouldBeMs(cli.ServerNow())
 	if shouldMs < 0 {
 		return // 起播提前量窗口内，曲目还没开始，无从校偏
 	}
-	actualMs, err := mpv.TimePos()
+	actualMs, settled, err := mpv.PlaybackSample()
 	if err != nil {
 		return // 文件刚加载，time-pos 暂不可用
 	}
-	drift := actualMs - shouldMs
-
-	// 校准阶段：一次绝对对齐（或小漂移直接以当前值为基线），收敛于
-	// 一两个样本，不再像稳定性判定那样连 seek 三四秒。
-	if !syncer.hasBaseline {
-		if syncer.awaitSample {
-			syncer.baseline = drift
-			syncer.hasBaseline = true
-			syncer.awaitSample = false
-			log.Printf("calibrated: output latency bias %dms", drift)
-			return
-		}
-		if drift > seekThreshold || drift < -seekThreshold {
-			log.Printf("drift %dms, seeking to %dms", drift, shouldMs)
-			mpv.SeekTo(float64(shouldMs) / 1000)
-			mpv.SetSpeed(1.0)
-			syncer.awaitSample = true
-		} else {
-			syncer.baseline = drift
-			syncer.hasBaseline = true
-		}
-		return
+	decision := syncer.observe(actualMs, shouldMs, pb.Rate, settled, time.Now())
+	if decision.calibrated {
+		log.Printf("calibrated: output latency bias %dms", decision.baseline)
 	}
-
-	// 校准后：只纠正超出基线的变化。seek 后基线作废重新学习，
-	// 输出设备延迟中途变化（蓝牙重连等）也能自适应。
-	corrected := drift - syncer.baseline
-	switch {
-	case corrected > seekThreshold || corrected < -seekThreshold:
-		log.Printf("drift %dms (bias %dms), seeking to %dms", corrected, syncer.baseline, shouldMs)
-		mpv.SeekTo(float64(shouldMs) / 1000)
-		mpv.SetSpeed(1.0)
-		syncer.reset()
-		syncer.awaitSample = true
-	default:
-		mpv.SetSpeed(1.0)
-		// REMOVED: 变速缓追分支（corrected > speedThreshold → 0.98, < -speedThreshold → 1.02）。
-		// 变速影响听感，改为仅 seek 方案。偏差未达 seekThreshold 时保持正常速度。
+	if decision.seek {
+		log.Printf("drift correction: seeking to %dms (bias %dms)", decision.targetMs, decision.baseline)
+		mpv.SeekTo(float64(decision.targetMs) / 1000)
 	}
+	mpv.SetSpeed(1.0)
 }
 
 func envOr(key, def string) string {

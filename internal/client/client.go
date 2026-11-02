@@ -357,6 +357,7 @@ type Playback struct {
 	UpdatedAt  int64       `json:"updated_at"`
 	Playing    bool        `json:"playing"`
 	Rate       float64     `json:"rate"`
+	Preparing  bool        `json:"preparing,omitempty"`
 }
 
 // ShouldBeMs 由五元组推算 serverNow 时刻的播放位置。

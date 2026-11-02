@@ -238,7 +238,7 @@ func (c *client) readLoop() {
 func (c *client) dispatch(typ, ref string, data json.RawMessage) {
 	if c.identity != nil && c.identity.PlayerID != "" {
 		switch typ {
-		case "ping", "player.hello", "player.state":
+		case "ping", "player.hello", "player.state", "player.ready":
 		default:
 			c.replyErr(ref, "forbidden", "Player connections only accept player-plane messages")
 			return
@@ -332,6 +332,9 @@ func (c *client) dispatch(typ, ref string, data json.RawMessage) {
 
 	case "player.state":
 		c.handlePlayerState(data)
+
+	case "player.ready":
+		c.handlePlayerReady(data)
 
 	case "room.join":
 		var d struct {

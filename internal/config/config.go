@@ -28,6 +28,20 @@ type CacheConfig struct {
 	MaxObjectBytes int64 `json:"max_object_bytes"`
 }
 
+type UnifiedAuthConfig struct {
+	// Enabled enables login through the existing 102 authentication gateway.
+	Enabled bool `json:"enabled"`
+	// VerifyURL is a server-to-server JSON endpoint such as
+	// http://127.0.0.1:5102/auth/unified/me.
+	VerifyURL string `json:"verify_url"`
+	// LoginURL is the browser entry point. It is public and returned to WebUI.
+	LoginURL string `json:"login_url"`
+	// PublicURL is this music server's HTTPS origin, used for browser callbacks.
+	PublicURL string `json:"public_url,omitempty"`
+	// CookieName is the signed gateway cookie accepted by VerifyURL.
+	CookieName string `json:"cookie_name"`
+}
+
 type Config struct {
 	// 监听地址，如 ":8080"
 	Addr string `json:"addr"`
@@ -58,6 +72,8 @@ type Config struct {
 	// OIDC 认证（Zitadel 等 IdP）。enabled 且配置完整时
 	// 开放 POST /api/v1/auth/oidc。
 	OIDC OIDCConfig `json:"oidc"`
+	// 102 统一认证。Yuzu 将浏览器携带的签名 Cookie 交给本机网关校验。
+	UnifiedAuth UnifiedAuthConfig `json:"unified_auth"`
 	// CORS 跨域配置
 	CORS CORSConfig `json:"cors"`
 	// NCM Provider（NeteaseCloudMusicApi 实例）
@@ -81,9 +97,9 @@ type OIDCConfig struct {
 }
 
 type NCMConfig struct {
-	Enabled     bool   `json:"enabled"`
-	BaseURL     string `json:"base_url"` // 如 http://127.0.0.1:3000
-	Level       string `json:"level"`    // 音质等级，默认 exhigh
+	Enabled bool   `json:"enabled"`
+	BaseURL string `json:"base_url"` // 如 http://127.0.0.1:3000
+	Level   string `json:"level"`    // 音质等级，默认 exhigh
 	// CoverDirect 封面取图默认模式：true=302 客户端直连（省服务器带宽），
 	// false=服务器代理。仅作用于未显式声明 CoverMode 的 provider；
 	// ncm/qq 已声明 Redirect，bili 已声明 Proxy（需 Referer，恒代理）。
@@ -115,6 +131,9 @@ func Default() Config {
 		CacheAutoPruneDays:          0,
 		PlaylistSyncIntervalMinutes: 0,
 		SessionTTLHours:             int(defaultSessionTTL / time.Hour),
+		UnifiedAuth: UnifiedAuthConfig{
+			CookieName: "yuna_unified_auth",
+		},
 		Media: MediaConfig{
 			MaxUploadBytes: 1 << 30,
 		},

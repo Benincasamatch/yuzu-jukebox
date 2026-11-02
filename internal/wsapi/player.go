@@ -155,6 +155,13 @@ func playerHasCapability(player *playerState, capability string) bool {
 	return false
 }
 
+// PlaybackStartBarrier implements room's optional start-barrier capability.
+// Only a fully registered Player that explicitly negotiated sync_start may
+// delay a Room start; ordinary listeners and older Agents never participate.
+func (c *client) PlaybackStartBarrier() bool {
+	return c.player != nil && playerHasCapability(c.player, "sync_start")
+}
+
 // JoinPlayerRoom 服务端直接迁移播放端到目标房间（快照由房间 actor 推送）。
 func (s *Server) JoinPlayerRoom(id, roomID string) error {
 	c, err := s.playerConn(id)
@@ -336,4 +343,17 @@ func (c *client) handlePlayerState(data json.RawMessage) {
 		c.player.muted = *d.Muted
 	}
 	c.server.playersMu.Unlock()
+}
+
+func (c *client) handlePlayerReady(data json.RawMessage) {
+	if c.player == nil || c.room == nil || !playerHasCapability(c.player, "sync_start") {
+		return
+	}
+	var d struct {
+		EntryID string `json:"entry_id"`
+	}
+	if json.Unmarshal(data, &d) != nil || d.EntryID == "" {
+		return
+	}
+	c.room.PlayerReady(c, d.EntryID)
 }

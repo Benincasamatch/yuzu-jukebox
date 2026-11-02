@@ -50,3 +50,13 @@ func TestDefaultSessionTTL(t *testing.T) {
 		t.Fatalf("configured SessionTTL() = %v, want 12h", cfg.SessionTTL())
 	}
 }
+
+func TestDefaultUnifiedAuthIsDisabled(t *testing.T) {
+	cfg := Default()
+	if cfg.UnifiedAuth.Enabled {
+		t.Fatal("unified auth must be opt-in")
+	}
+	if cfg.UnifiedAuth.CookieName != "yuna_unified_auth" {
+		t.Fatalf("unified auth cookie = %q", cfg.UnifiedAuth.CookieName)
+	}
+}

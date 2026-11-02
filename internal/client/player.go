@@ -46,6 +46,22 @@ func (c *Client) SendPlayerState(volume int, muted bool) error {
 	return c.conn.Write(context.Background(), websocket.MessageText, payload)
 }
 
+// SendPlayerReady reports that the current queue entry is loaded and can start
+// on the next scheduled server timestamp. It is fire-and-forget; entry_id makes
+// delayed reports harmless when the same track is queued more than once.
+func (c *Client) SendPlayerReady(entryID string) error {
+	payload, err := json.Marshal(map[string]any{
+		"type": "player.ready",
+		"data": map[string]any{"entry_id": entryID},
+	})
+	if err != nil {
+		return err
+	}
+	c.wmu.Lock()
+	defer c.wmu.Unlock()
+	return c.conn.Write(context.Background(), websocket.MessageText, payload)
+}
+
 // ParsePlayerCommand 解析服务端下发的 player.command。
 func ParsePlayerCommand(m Message) (op string, value json.RawMessage, err error) {
 	var d struct {

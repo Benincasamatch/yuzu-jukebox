@@ -9,6 +9,7 @@ import (
 	"log"
 	"mime"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -40,6 +41,8 @@ type Server struct {
 
 	oidc        *auth.OIDCValidator // nil = OIDC 未启用
 	oidcRoleMap map[string][]string
+	unified     *auth.UnifiedAuthValidator // nil = 102 统一认证未启用
+	browserAuth browserAuthStore
 
 	// coverDirectDefault 是未声明 CoverMode 的 provider 的封面取图默认：
 	// true=302 客户端直连（省服务器带宽），false=服务器代理。已声明的 provider 以声明为准。
@@ -83,13 +86,14 @@ func NewServer(
 	ws *wsapi.Server,
 	oidc *auth.OIDCValidator,
 	oidcRoleMap map[string][]string,
+	unified *auth.UnifiedAuthValidator,
 	coverDirectDefault bool,
 	maxUploadBytes int64,
 ) *Server {
 	return &Server{
 		st: st, authm: authm, integrations: integrations, bindings: bindings,
 		rooms: rooms, reg: reg, local: lp, cache: c, controls: controls, ws: ws,
-		oidc: oidc, oidcRoleMap: oidcRoleMap,
+		oidc: oidc, oidcRoleMap: oidcRoleMap, unified: unified,
 		coverDirectDefault: coverDirectDefault, maxUploadBytes: maxUploadBytes,
 	}
 }
@@ -97,6 +101,12 @@ func NewServer(
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/v1/auth/guest", s.guestAuth)
+	mux.HandleFunc("POST /api/v1/auth/unified", s.unifiedAuth)
+	mux.HandleFunc("GET /api/v1/auth/unified/config", s.unifiedAuthConfig)
+	mux.HandleFunc("GET /api/v1/auth/browser/start", s.browserAuthStart)
+	mux.HandleFunc("GET /api/v1/auth/browser/callback", s.browserAuthCallback)
+	mux.HandleFunc("POST /api/v1/auth/browser/callback", s.browserAuthCallback)
+	mux.HandleFunc("POST /api/v1/auth/browser/exchange", s.browserAuthExchange)
 	mux.HandleFunc("POST /api/v1/auth/oidc", s.oidcAuth)
 	mux.HandleFunc("GET /api/v1/auth/oidc/config", s.oidcConfig)
 	mux.HandleFunc("POST /api/v1/auth/external-binding-codes", s.issueExternalBindingCode)
@@ -263,7 +273,7 @@ func (s *Server) requireRole(w http.ResponseWriter, r *http.Request, role string
 	return id, true
 }
 
-// requireNonGuest 认证并要求非 Guest 身份（password/oidc/player）。
+// requireNonGuest 认证并要求非 Guest 身份（password/oidc/unified/player）。
 // Guest 是任意昵称自声明身份，不授予歌单创建权；Integration synthetic guest
 // 的 Kind 也是 "guest"，天然排除。
 func (s *Server) requireNonGuest(w http.ResponseWriter, r *http.Request) (auth.Identity, bool) {
@@ -334,6 +344,50 @@ func (s *Server) guestAuth(w http.ResponseWriter, r *http.Request) {
 		s.audit(r.Context(), id.ID, "auth.login_failed", body.Name, map[string]any{"reason": "invalid_admin_password"})
 	}
 	auth.LogAdminGrant(id, "guest-password", r.RemoteAddr)
+	writeJSON(w, http.StatusOK, map[string]any{"identity": id, "session_token": token})
+}
+
+// unifiedAuthConfig exposes only the browser entry point. The verifier URL
+// remains server-side and is never sent to clients.
+func (s *Server) unifiedAuthConfig(w http.ResponseWriter, r *http.Request) {
+	if s.unified == nil {
+		writeErr(w, http.StatusNotFound, "not_found", "unified auth not enabled")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"login_url": s.unified.LoginURL(), "browser_login": s.browserAuth.publicURL != ""})
+}
+
+// unifiedAuth exchanges the signed 102 gateway cookie for a Yuzu session.
+// The gateway's local-account is_admin flag maps to every Yuzu administrator
+// role. Non-admin permission level 1 maps only to media_admin; later logins
+// always rewrite the Principal from the current gateway snapshot.
+func (s *Server) unifiedAuth(w http.ResponseWriter, r *http.Request) {
+	if s.unified == nil {
+		writeErr(w, http.StatusNotFound, "not_found", "unified auth not enabled")
+		return
+	}
+	cookie, err := r.Cookie(s.unified.CookieName())
+	if err != nil || cookie.Value == "" {
+		writeErr(w, http.StatusUnauthorized, "unauthorized", "unified login required")
+		return
+	}
+	claims, err := s.unified.Validate(r.Context(), cookie.Value)
+	if err != nil {
+		if errors.Is(err, auth.ErrUnifiedSession) {
+			writeErr(w, http.StatusUnauthorized, "unauthorized", "unified login required")
+			return
+		}
+		writeErr(w, http.StatusBadGateway, "upstream_unavailable", "unified auth service unavailable")
+		return
+	}
+	id := auth.UnifiedIdentity(claims, auth.UnifiedRoles(claims))
+	token, err := s.authm.IssueAuthenticatedSession(id)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "internal", "failed to issue session")
+		return
+	}
+	auth.LogAdminGrant(id, "unified-auth", r.RemoteAddr)
+	s.audit(r.Context(), id.ID, "auth.unified", "", map[string]any{"name": id.Name})
 	writeJSON(w, http.StatusOK, map[string]any{"identity": id, "session_token": token})
 }
 
@@ -1394,6 +1448,26 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 		if mt := mime.TypeByExtension(ext); mt != "" {
 			w.Header().Set("Content-Type", mt)
 		}
+	}
+
+	// Browsers often start playback with bytes=0-. A cache miss can serve that
+	// request sequentially while writing the cache, without waiting for a full
+	// download. A cached/local file still gets normal Range semantics.
+	if r.Header.Get("Range") == "bytes=0-" {
+		rc, err := s.cache.OpenStream(r.Context(), ref)
+		if err != nil {
+			s.providerError(w, r, "open provider stream", err)
+			return
+		}
+		defer rc.Close()
+		if f, ok := rc.(*os.File); ok {
+			fi, _ := f.Stat()
+			http.ServeContent(w, r, fi.Name(), fi.ModTime(), f)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.Copy(w, rc)
+		return
 	}
 
 	if r.Header.Get("Range") != "" {

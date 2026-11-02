@@ -282,8 +282,7 @@ func (c *Cache) openStreamOnce(ctx context.Context, ref provider.TrackRef) (io.R
 	c.inflight[ref] = dl
 	c.mu.Unlock()
 
-	// 发起上游请求。注意：不用调用方 ctx——下载的生命周期独立于
-	// 首个客户端连接（客户端断开后转后台继续，见 teeReader.drain）。
+	// 上游有独立超时；首个客户端断开时由 teeReader.Close 取消。
 	upCtx, upCancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	req, err := http.NewRequestWithContext(upCtx, http.MethodGet, loc.URL, nil)
 	if err != nil {
@@ -359,9 +358,7 @@ func (c *Cache) finishInflight(ref provider.TrackRef, dl *download, err error) {
 }
 
 // teeReader 读上游的同时写临时文件。
-// 生命周期与首个客户端连接解耦：客户端提前断开时，下载移交后台
-// goroutine 继续完成（drain），缓存照常客成——
-// 这是抗 MPV"探测-断开-重开"模式的关键。
+// 只有读取到 EOF 的完整对象才会成为缓存。客户端提前断开时丢弃临时文件。
 type teeReader struct {
 	c      *Cache
 	ref    provider.TrackRef
@@ -371,9 +368,8 @@ type teeReader struct {
 	tmp    *os.File
 	cancel context.CancelFunc // 上游请求的超时控制
 
-	mu        sync.Mutex
-	done      bool // 已读完并 finalize
-	handedOff bool // 已移交后台 drain
+	mu   sync.Mutex
+	done bool // 已读完并 finalize
 }
 
 func (t *teeReader) Read(p []byte) (int, error) {
@@ -420,53 +416,16 @@ func (t *teeReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// Close 由 HTTP 层defer调用。客户端提前断开（未读到 EOF）时，
-// 不中止下载——移交后台继续，缓存照常客成，后续请求直接命中。
+// Close 由 HTTP 层 defer 调用；提前断开时停止上游并删除未完成的缓存。
 func (t *teeReader) Close() error {
 	t.mu.Lock()
 	if t.done {
 		t.mu.Unlock()
 		return t.body.Close()
 	}
-	if t.handedOff {
-		t.mu.Unlock()
-		return nil
-	}
-	t.handedOff = true
 	t.mu.Unlock()
-	log.Printf("[cache] %s: client disconnected, download continues in background", t.ref)
-	go t.drain()
+	t.fail(context.Canceled)
 	return nil
-}
-
-// drain 后台完成剩余下载。
-func (t *teeReader) drain() {
-	var source io.Reader = t.body
-	if t.c.maxObjectBytes > 0 {
-		remaining := t.c.maxObjectBytes - t.dl.fetched.Load()
-		if remaining < 0 {
-			t.fail(fmt.Errorf("%w: limit %d", ErrObjectTooLarge, t.c.maxObjectBytes))
-			return
-		}
-		if remaining < 1<<63-1 {
-			source = io.LimitReader(t.body, remaining+1)
-		}
-	}
-	n, err := io.Copy(t.tmp, source)
-	t.body.Close()
-	t.dl.fetched.Add(n)
-	if err != nil {
-		t.fail(fmt.Errorf("background drain: %w", err))
-		log.Printf("[cache] %s: background download failed: %v", t.ref, err)
-		return
-	}
-	if t.c.maxObjectBytes > 0 && t.dl.fetched.Load() > t.c.maxObjectBytes {
-		err := fmt.Errorf("%w: limit %d", ErrObjectTooLarge, t.c.maxObjectBytes)
-		t.fail(err)
-		log.Printf("[cache] %s: background download failed: %v", t.ref, err)
-		return
-	}
-	t.finalize()
 }
 
 func (t *teeReader) fail(err error) {
@@ -530,13 +489,13 @@ func (t *teeReader) finalize() {
 	}
 }
 
-// Prefetch 后台预拉取（用于队列预解析）。错误静默——播放时还会重试。
+// Prefetch 预拉取完整曲目供后续播放复用，由调用方在后台运行。
+// 失败不影响队列；播放时仍会重试，并复用已有的并发下载去重。
 func (c *Cache) Prefetch(ref provider.TrackRef) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	if c.ensure(ctx, ref) == nil {
-		// Local-provider files bypass finalize, so notify here as well. Remote
-		// files may notify twice; the distribution request is idempotent.
+		// 本地文件不经过 finalize，也需要通知可选分发后端。
 		c.notifyReady(ref)
 	}
 }

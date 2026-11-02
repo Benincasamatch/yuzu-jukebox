@@ -99,6 +99,23 @@ GC 永远收不到目标，容量压力会反复出现。
 }
 ```
 
+102 统一认证部署可增加：
+
+```json
+{
+  "unified_auth": {
+    "enabled": true,
+    "verify_url": "http://127.0.0.1:5102/auth/unified/me",
+    "login_url": "https://102.yuna.team/UnifiedAuth/",
+    "cookie_name": "yuna_unified_auth"
+  }
+}
+```
+
+`verify_url` 仅由服务端访问；WebUI 只能从公开配置端点获得 `login_url`。统一认证
+`/me` 响应中的本地 `is_admin` 会映射为全部 Yuzu 管理角色；非管理员的
+`permission_level=1` 会映射为仅 `media_admin`，用于歌单导入与媒体管理。
+
 - `secret_key`：**丢失 = credentials 表全部不可解密**（ncm/bili cookie 需重登）。
   备份数据目录时必须连同 config.json 一起备份。
 - `config.json` 与 `data/` 目录建议 `chmod 600` / `chmod 700`：secret_key、

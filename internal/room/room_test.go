@@ -256,6 +256,7 @@ type recordingClient struct {
 	id        auth.Identity
 	messages  chan any
 	interests RoomInterest // 0 = 默认 InterestAll
+	barrier   bool
 }
 
 func (c *recordingClient) ID() string              { return c.id.ID }
@@ -267,6 +268,7 @@ func (c *recordingClient) Interests() RoomInterest {
 	}
 	return c.interests
 }
+func (c *recordingClient) PlaybackStartBarrier() bool { return c.barrier }
 
 func TestAddSnapshotsRequesterName(t *testing.T) {
 	r, st := newTestRoom(t, "")
@@ -750,6 +752,71 @@ func TestAdvanceSchedulesStartLead(t *testing.T) {
 	// 预定开播时刻 = updated_at + |position_ms|，必须落在切歌之后
 	if startAt := pb.UpdatedAt - pb.PositionMs; startAt <= before {
 		t.Fatalf("scheduled start %d, want later than switch time %d", startAt, before)
+	}
+}
+
+func TestPlayerReadyBarrierSchedulesSharedStart(t *testing.T) {
+	r, _ := newTestRoom(t, `{"start_lead_ms":1200}`)
+	player := &recordingClient{
+		id: auth.Identity{
+			ID: "pl_sync", Name: "Sync Speaker", Kind: "player", PlayerID: "sync-speaker",
+		},
+		messages: make(chan any, 8), interests: InterestPlayback, barrier: true,
+	}
+	r.Join(player)
+	_ = waitMsg(t, player.messages, time.Second) // idle join snapshot
+
+	if err := r.AddFor(guest, mkEntry("local:barrier", guest.ID)); err != nil {
+		t.Fatal(err)
+	}
+	preparing, err := r.Snapshot(guest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pb := preparing.Playback
+	if pb.Current == nil || !pb.Preparing || pb.Playing || pb.PositionMs != 0 {
+		t.Fatalf("preparing playback = %#v", pb)
+	}
+
+	r.PlayerReady(player, pb.Current.EntryID)
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		started, err := r.Snapshot(guest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pb = started.Playback
+		if pb.Playing && !pb.Preparing {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if !pb.Playing || pb.Preparing || pb.PositionMs != -1200 {
+		t.Fatalf("released playback = %#v", pb)
+	}
+}
+
+func TestPlayerReadyBarrierIgnoresStaleEntry(t *testing.T) {
+	r, _ := newTestRoom(t, `{"start_lead_ms":1200}`)
+	player := &recordingClient{
+		id: auth.Identity{
+			ID: "pl_sync", Name: "Sync Speaker", Kind: "player", PlayerID: "sync-speaker",
+		},
+		messages: make(chan any, 8), interests: InterestPlayback, barrier: true,
+	}
+	r.Join(player)
+	_ = waitMsg(t, player.messages, time.Second)
+	if err := r.AddFor(guest, mkEntry("local:barrier", guest.ID)); err != nil {
+		t.Fatal(err)
+	}
+	r.PlayerReady(player, "stale-entry")
+	time.Sleep(20 * time.Millisecond)
+	snapshot, err := r.Snapshot(guest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !snapshot.Playback.Preparing || snapshot.Playback.Playing {
+		t.Fatalf("stale ready released playback: %#v", snapshot.Playback)
 	}
 }
 

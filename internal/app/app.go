@@ -107,10 +107,20 @@ func New(ctx context.Context, cfg config.Config) (*App, error) {
 		oidcValidator = auth.NewOIDCValidator(cfg.OIDC.Issuer, cfg.OIDC.ClientID, cfg.OIDC.ExtraClientIDs...)
 		log.Printf("oidc: issuer %s (client_id %s, extras %v)", cfg.OIDC.Issuer, cfg.OIDC.ClientID, cfg.OIDC.ExtraClientIDs)
 	}
+	var unifiedAuthValidator *auth.UnifiedAuthValidator
+	if cfg.UnifiedAuth.Enabled && cfg.UnifiedAuth.VerifyURL != "" && cfg.UnifiedAuth.LoginURL != "" {
+		unifiedAuthValidator = auth.NewUnifiedAuthValidator(
+			cfg.UnifiedAuth.VerifyURL, cfg.UnifiedAuth.LoginURL, cfg.UnifiedAuth.CookieName,
+		)
+		log.Printf("unified auth: verifier %s", cfg.UnifiedAuth.VerifyURL)
+	}
 
 	ws := wsapi.NewServer(authm, playerAuth, controls, st)
-	api := httpapi.NewServer(st, authm, integrations, bindings, rooms, reg, lp, c, controls, ws, oidcValidator, cfg.OIDC.RoleMapping, cfg.NCM.CoverDirect, cfg.Media.MaxUploadBytes)
+	api := httpapi.NewServer(st, authm, integrations, bindings, rooms, reg, lp, c, controls, ws, oidcValidator, cfg.OIDC.RoleMapping, unifiedAuthValidator, cfg.NCM.CoverDirect, cfg.Media.MaxUploadBytes)
 	api.SetCoverSecret(key)
+	if err := api.ConfigureBrowserAuth(cfg.UnifiedAuth.PublicURL); err != nil {
+		return nil, err
+	}
 	api.SetPlaylistCoverDir(filepath.Join(cfg.MediaDir, "playlist_covers"))
 	api.ConfigureDistribution(distributionService, accelerationRegistry)
 

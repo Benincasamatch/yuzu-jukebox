@@ -94,6 +94,14 @@ should_be = position_ms                                        (paused 时)
     时间线上确实已经播过去了。
   - 客户端 MAY 用已学到的设备输出延迟基线把开声动作提前同等毫秒，让声音而非
     指令落在预定时刻上（见下方输出延迟区分）。
+- **Headless Player 就绪屏障**：当前 Room 内存在声明 `sync_start` capability 的
+  在线 Player 时，切歌先广播 `preparing=true, playing=false, position_ms=0`。
+  此状态已经携带当前曲目和按身份签发的 `stream_url`，所有客户端立即预载但保持
+  静音。参与屏障的 Player 在媒体与缓存可播放后发送 `player.ready`；全部就绪后，
+  服务端再广播 `preparing=false, playing=true` 与正常的负 `position_ms` 起播窗口，
+  网页和音响按同一个服务端时刻开声。屏障最多等待 2 秒，超时自动放行；离线 Player、
+  旧版未声明能力的 Player 均不阻塞。`entry_id` 是 ready 的竞态保护，同曲复播也不会
+  接受上一条曲目的迟到通知。
 - 对齐策略（客户端尽力而为，协议不强制）：
   - |偏差| > 150ms → seek
   - ≤ 150ms → 不动
@@ -102,7 +110,8 @@ should_be = position_ms                                        (paused 时)
     - (b) 对齐 seek 生效后的首个**有效**漂移样本即为该偏差，学为基线 `drift_baseline`，此后只纠正超出基线的变化——校准开销为一次 seek，而非反复拽恒定读数差造成的 seek 风暴。细则：
       - 基线为每曲目状态：换曲目时清零并重新进入待学习；开播定位（a）即首次对齐 seek；
       - 学习样本须在 seek 落定且缓冲健康时采集（Web：`!seeking && readyState >= HAVE_FUTURE_DATA`；MPV：seek 完成且未 buffering），否则暂缓学习——缓冲冻结期的读数不是延迟偏差；
-      - 待学习期间 |样本| > 1s 视为初始定位未生效而非输出延迟：先按无基线对齐一次，保持待学习；
+      - yuzu-agent 使用 `audio-pts`（含音频驱动延迟）采样；同步起播屏障后首个稳定样本
+        若仍超过 150ms，视为起播迟到并先绝对对齐，不吸收为设备基线；
       - 纠正性 seek 目标为 `should_be + drift_baseline`（补偿读数差，听觉位置一次到位）；该 seek 生效后重新学习基线，残余抖动被基线吸收而非触发新 seek。
 
 ### 2.3 TrackRef 扩展（provider 自定义 id 段）
@@ -163,9 +172,55 @@ POST /api/v1/auth/oidc { "id_token": "<IdP 签发的 ID token>", "access_token":
 - IdP 侧前提（Zitadel console）：Native 类型应用。角色进 ID token 需 **Application 级**设置（Token Settings 中勾选包含 User Roles 的选项，旧版 UI 叫 "User Roles Inside ID Token"，新版与 Project 级同名为 "Assert Roles on Authentication"，API 字段 `id_token_role_assertion`）——这是角色映射的主路径。Project 级 "Assert Roles on Authentication" 只让 roles 出现在 userinfo，为可选兜底（客户端传 access_token 时服务端会合并 userinfo 角色）。替代方案：客户端在授权请求中携带 scope `urn:zitadel:iam:org:projects:roles`，可不依赖上述 console 设置让 roles 进 token。
 - 客户端获取 id_token 的方式服务端不感知：CLI/agent 推荐 Device Authorization Grant；WebUI 推荐 Authorization Code + PKCE。
 
+### 3.3.1 102 统一认证
+
+启用 `unified_auth` 后，WebUI 可将 `.102.yuna.team` 域的 HttpOnly 统一认证
+Cookie 交换为 Yuzu session：
+
+```http
+POST /api/v1/auth/unified
+Cookie: yuna_unified_auth=<signed gateway session>
+```
+
+Yuzu 不解析 Cookie，也不持有统一认证签名密钥；它只把指定 Cookie 转交给配置的
+本机 `verify_url`，并接受其 JSON 身份快照。统一账户 ID 经哈希得到稳定的
+`u102_…` Principal，`kind=unified`；对外 `identity.name` 固定使用统一认证数据库的
+`username`（不使用资料字段 `name`），因此所有用户名称展示均以数据库用户名为准。
+普通账户获得 `listener + requester`；
+`is_admin=true` 同时映射为 `room_admin + media_admin + sys_admin`；非管理员账户中，
+统一认证数据库用户组的 `level=1` 映射为仅 `media_admin`，可导入/管理歌单与媒体，
+但不获得房间管理或系统控制面权限。其他等级保持 `listener + requester`。同一账户
+后续登录会更新同一个 Principal，因此用户组等级或管理员状态变更后再次认证会同步角色。
+
+`GET /api/v1/auth/unified/config` 公开浏览器 `login_url` 与 `browser_login` 能力标志，不公开服务端
+`verify_url`。Cookie 缺失、过期或校验失败返回 401；认证服务不可用返回 502。
+
+### 3.3.2 安卓浏览器登录回传
+
+配置 `unified_auth.public_url` 为音乐服务的 HTTPS origin 后，`browser_login=true`。
+App 使用系统浏览器认证，不从 WebView 读取或复制浏览器 Cookie：
+
+- `GET /api/v1/auth/browser/start?provider=local|sso&state=<32字节base64url>&code_challenge=<S256>`：
+  建立 10 分钟有效的登录流程和浏览器绑定 HttpOnly/Secure Cookie，跳转网关。
+  `local` 使用 `login_url`，`sso` 使用其 `/zitadel` 子路由。网关的 `next` 是
+  `public_url/api/v1/auth/browser/callback?flow=…`，不接受客户端指定回调地址。
+- `GET /api/v1/auth/browser/callback`：验证浏览器绑定与网关 Cookie，显示账号确认页。
+  `POST` 同路径验证 CSRF 并生成一次性授权码，页面提供用户主动点击的
+  `yuzu-jukebox://login?code=…&state=…` 链接。正式会话 token 永不进入 URL。
+- `POST /api/v1/auth/browser/exchange {"code":"…","code_verifier":"…"}`：验证 S256，
+  原子消费两分钟有效的授权码并签发标准 `{identity,session_token}`。
+  网关验证和角色映射与 §3.3.1 相同，错误 verifier 不消费授权码，重复/过期兑换为 401。
+
+未完成登录和授权码仅保存在服务进程内，合计上限 1000；服务重启后需重新登录。
+本流程适用于网关可将 Cookie 发给 `public_url` 且允许该回跳地址的部署（本部署为
+`.102.yuna.team`）。App 的配置与兑换请求需要 CORS 允许 `https://localhost`。
+
 ### 3.4 Principal、角色与当前状态授权
 
-`Principal` 是持久主体，当前记录包含 `id/name/avatar/kind/roles/active`（OIDC 主体另存 `oidc_subject` 与头像 `users.avatar`）。对外的 `identity` JSON 仍只有 `id/name/avatar/kind/roles`；`active` 是服务端授权状态。
+`Principal` 是持久主体，当前记录包含 `id/name/avatar/kind/roles/active`（kind 包含
+`guest/password/oidc/unified/player`；OIDC 主体另存 `oidc_subject` 与头像
+`users.avatar`）。对外的 `identity` JSON 仍只有 `id/name/avatar/kind/roles`；
+`active` 是服务端授权状态。
 
 | role / capability | 当前语义 |
 |---|---|
@@ -173,7 +228,7 @@ POST /api/v1/auth/oidc { "id_token": "<IdP 签发的 ID token>", "access_token":
 | `requester` | 点歌以及搜索、Provider/歌单读取等 requester 操作 |
 | `room_admin` | 全局 Room 管理员；是所有 Room 的 controller，并可管理 Integration 映射与 Room grant |
 | `media_admin` | Provider 凭据、本地媒体、缓存与歌单写操作 |
-| `sys_admin` | 加速/分发控制面专属：创建/修改/删除 acceleration、control/backend URL、交付凭据与库存刷新。仅口令管理员（§3.1）或 OIDC `role_mapping` 授予；`media_admin` 不可触及（防凭据型 SSRF）。加速 URL 校验：`http` 仅允许 localhost/环回/私网 IP，拒绝链路本地（含云元数据）、组播、未指定与广播地址 |
+| `sys_admin` | 加速/分发控制面专属：创建/修改/删除 acceleration、control/backend URL、交付凭据与库存刷新。仅口令管理员（§3.1）、102 统一认证本地管理员（§3.3.1）或 OIDC `role_mapping` 授予；`media_admin` 不可触及（防凭据型 SSRF）。加速 URL 校验：`http` 仅允许 localhost/环回/私网 IP，拒绝链路本地（含云元数据）、组播、未指定与广播地址 |
 | Room grant `controller` | 不是 role；只让指定 Principal 控制指定 Room。**不可授予 `kind=guest` 主身份**（guest ID 由名字确定性派生、可伪造，见 §3.1） |
 
 Room 控制授权的完整判定是：
@@ -298,12 +353,12 @@ Headless Agent 不是 guest/OIDC Principal，也不使用管理员口令。`room
 
 → { "type": "player.hello", "ref": "2", "data": {
       "device": "living-room-host", "version": "1.0.0",
-      "caps": ["volume", "mute"]
+      "caps": ["volume", "mute", "sync_start"]
   } }
 ← { "type": "player.hello.ok", "ref": "2", "data": { "player_id": "living-room" } }
 ```
 
-- `player_key` 不能与 `name/password/session_token` 混用。认证后连接只允许 `ping`、`player.hello`、`player.state`；Player 没有 Yuzu role，不能作为 Principal 点歌或控制 Room。
+- `player_key` 不能与 `name/password/session_token` 混用。认证后连接只允许 `ping`、`player.hello`、`player.state`、`player.ready`；Player 没有 Yuzu role，不能作为 Principal 点歌或控制 Room。
 - `player.hello` 不接受客户端声明的 Player ID；服务端只信任 key 解析出的持久 Player。每个 Player ID 同时只保留一条在线连接，新连接会关闭旧连接。
 - Room 分配由 `room_admin` 持久管理。若 Player 已分配 Room，`player.hello.ok` 之后服务端自动推送 `room.joined` 与 `playback.changed`；未分配时 Agent 保持在线等待。Player 不能自行 `room.join`/`room.leave`。Headless Player 是输出端，不订阅 `queue.snapshot`、`queue.patch`、`radio.changed` 或 `listeners.changed`，也不进入 `listeners` 列表；其加入/离开不触发 `listeners.changed`，也不计入大厅 `listener_count`。
 - 停用 Player、轮换 key 或删除 Player 都会立即关闭在线连接。停用保留 key 与 Room 分配；重新启用后可用原 key 重连。轮换后旧 key 立即失效；删除级联清理 Room 分配。
@@ -345,11 +400,14 @@ NCM 的 `MUSIC_U` 凭据是服务端级单例，不是每个 Principal 各持一
   "position_ms": 30210,
   "updated_at": 1720000000123,
   "playing": true,
-  "rate": 1.0
+  "rate": 1.0,
+  "preparing": false
 }
 ```
 
 - 空闲时 `current` 为 `null`、`playing` 为 `false`。
+- `preparing=true` 时当前曲目正在等待同步 Player 预载完成：`current` 与
+  `stream_url` 已可用，但时间线冻结在 0，客户端只能预载，不得出声或学习 drift。
 - `stream_url` 仅出现在 `current` 上，且**按接收身份签发**（见 4.4），不同听众收到的票据不同。
 
 **队列基线 `queue.snapshot`：**
@@ -501,7 +559,7 @@ NCM 的 `MUSIC_U` 凭据是服务端级单例，不是每个 Principal 各持一
 - `stream_url` 中的 `ticket` 为短时效（5 分钟）、绑定身份与 track 的令牌。
 - 票据在 TTL 内**可复用**：客户端的 Range 请求与断线重试都依赖同一 URL。曲目播完（切歌/自然结束）时该曲目所有票据立即失效。
 - 目的：凭据永不下发；`/stream` 端点无 cookie 会话也可鉴权（`<audio>` 标签、MPV 均适用）。
-- 仅**当前播放曲目**附带 `stream_url`；队列条目只给元数据。下一首的可播放性由服务端缓存预取保证（进入 PLAYING 时对队首做 Resolve + 预拉取），待其成为当前曲目时才下发 URL。
+- 仅**当前播放曲目**附带 `stream_url`；队列条目只给元数据。曲目成为当前项时服务端异步预检可播放性，同时后台下载下一首待播曲目的完整音频缓存；空队列新增歌曲（包括电台补充）也会触发。服务重启恢复时预下载当前曲目与下一首，失败不阻塞队列，播放请求仍可重试。
 
 ### 4.7 房间治理策略
 
@@ -533,13 +591,17 @@ NCM 的 `MUSIC_U` 凭据是服务端级单例，不是每个 Principal 各持一
 ```json
 agent:  → {"type":"auth","data":{"player_key":"yzp_…"}}
 server: ← {"type":"auth.ok","data":{"identity":{"kind":"player",…}}}
-agent:  → {"type":"player.hello","data":{"device":"speaker-01","version":"1.0.0","caps":["volume","mute"]}}
+agent:  → {"type":"player.hello","data":{"device":"speaker-01","version":"1.0.0","caps":["volume","mute","sync_start"]}}
 server: ← {"type":"player.hello.ok","data":{"player_id":"living-room-left"}}
 agent:  → {"type":"player.state","data":{"volume":42,"muted":false}}
+agent:  → {"type":"player.ready","data":{"entry_id":"e_991"}}
 server: ← {"type":"player.command","data":{"op":"set_volume","value":37}}
 ```
 
 - Player ID 只由 key 的持久记录决定；`player.hello` 不能声明 ID。在线连接断开只清除 runtime state，不删除 Player 或 Room 分配。
+- `sync_start` capability 表示 Player 参加切歌就绪屏障。收到 `preparing=true` 后先静默
+  加载；确认媒体与缓存可播放后发送 `player.ready`。服务端只接受当前 Room、当前
+  `entry_id` 的通知；重复或迟到通知忽略。全部参与者 ready 或 2 秒超时后统一起播。
 - 一个 Room 可持久分配多个 Player，一个 Player 最多属于一个 Room。`room_admin` 用 `PUT /api/v1/rooms/{id}/players/{player_id}` 分配在线或离线 Player；在线时立即迁入。对应 DELETE 解除分配并使在线 Agent 立即离房但保持连接；`GET .../players` 始终包含离线分配。
 - Room output volume 独立持久化。未设置时 `GET /api/v1/rooms/{id}/output` 返回 `"volume":null`，服务端不会覆盖设备本地音量；首次 PATCH 后成为 Room desired state。
 - `PATCH /api/v1/rooms/{id}/output {"volume":0..100}` 先持久化 desired volume，再向当前 Room 内所有已 `player.hello` 且声明 `volume` capability 的连接下发 `player.command`。没有在线 Agent 仍成功；离线 Agent、重连 Agent 或之后迁入该 Room 的 Agent 会在注册/加入时自动收敛。
@@ -649,6 +711,8 @@ played_ms >= min(total_ms / 2, 240000)
 | 端点 | 权限 | 说明 |
 |---|---|---|
 | `POST /api/v1/auth/guest` | — | 访客认证，body `{"name", "password"}`（password 为全局管理员口令，可选）；返回 `{identity, session_token}` |
+| `POST /api/v1/auth/unified` | 统一认证 Cookie | 经本机 102 认证服务校验 Cookie；`is_admin=true` 映射全部管理角色，用户组 `level=1` 映射仅 `media_admin`，并返回 `{identity, session_token}`；未启用 404 |
+| `GET /api/v1/auth/unified/config` | — | 公开统一认证浏览器 `login_url`；未启用 404 |
 | `POST /api/v1/auth/oidc` | — | OIDC 认证，body `{"id_token","access_token"?}`；返回 `{identity, session_token}`；未启用 404 |
 | `GET /api/v1/auth/oidc/config` | — | 公开 OIDC 配置：issuer / client_id / client_ids（含 extra_client_ids）；未启用 404 |
 | `DELETE /api/v1/auth/session` | 非空 Bearer token | 按所给 token 吊销会话（即使已失效也返回成功）；缺 Authorization 时 401 |
@@ -948,6 +1012,7 @@ Content-Type: application/json
 `GET /api/v1/providers/{id}/similar` 是独立的一次性检索，不建立 `TrackSource`、不维护 chained source 的 seed/seen 状态。`track` 是该 Provider 作用域内的裸曲目 ID；NCM 用服务端配置凭据调用 `/simi/song`。成功返回 `{"tracks":[...]}`，曲目形状与封面代理规则同上。缺少 `track`、非法 `limit` 为 400 `bad_request`；Provider 不存在为 404 `not_found`；未实现 `provider.SimilarQuerier` 或明确返回 `provider.ErrNotSupported` 时沿用歌词能力缺席映射，返回 501 `not_supported`；其它上游错误返回 502 `provider_error`。
 
 配置 `cache_auto_prune_days` 控制自动按龄清理：默认 `0`（关闭）；正整数时每 6 小时清理超过该天数未访问的缓存，正在下载的条目跳过。
+远端音频仅在实际拉流时边播边写；客户端提前断开会取消拉取并删除未完成的临时文件，完整拉取后才进入缓存索引。首次 `Range: bytes=0-` 请求可按顺序流式播放（返回 200 完整响应）；其它未命中的 Range 请求仍需先取得完整文件，以便提供准确的随机访问。
 
 #### 6.2.4 歌手实体解析与电台源目录合同
 
@@ -1265,7 +1330,8 @@ WS 错误仍使用 `{"type":"error","ref":"...","data":{"code","message"}}`；RE
 每次 playback.changed：
   current 为 null          → 停止播放
   track_ref 变了           → 用 stream_url 加载新媒体
-  playing 变了             → 同步暂停/恢复
+  playing 变了             → 同步暂停/恢复；同一 entry 的控制状态 MUST 立即应用，
+                             不得进入用于连续切歌的防抖窗口
   should_be < 0            → 起播提前量窗口：装载后保持暂停预缓冲，
                              到 updated_at + (-position_ms) 时刻再开声，
                              此期间跳过校偏（§2.2）
@@ -1279,6 +1345,9 @@ WS 错误仍使用 `{"type":"error","ref":"...","data":{"code","message"}}`；RE
 
 纯 seek，不调速：变速会改变音高与听感，代价高于一次 150ms 以上的跳转。
 `drift_baseline` 是输出链路延迟造成的读数偏差，学习与使用细则见 §2.2。
+参考 `yuzu-agent` 在 MPV/Pulse 路径使用 50ms 软件缓冲和 20ms Pulse 缓冲，
+减少暂停与软件音量命令之后仍在上游队列中的旧 PCM；部署方若增加额外转发层，
+仍需单独约束该层缓冲，并在降低缓冲后验证无 underrun/爆音。
 
 
 #### 9.2.1 Headless Agent 连接时序

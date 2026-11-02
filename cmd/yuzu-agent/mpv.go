@@ -14,11 +14,11 @@ import (
 
 // mpvClient 通过 MPV 的 JSON IPC（unix socket）控制播放器。
 type mpvClient struct {
-	cmd  *exec.Cmd
-	conn net.Conn
-	enc  *json.Encoder
-	wmu  sync.Mutex
-	pmu  sync.Mutex
+	cmd     *exec.Cmd
+	conn    net.Conn
+	enc     *json.Encoder
+	wmu     sync.Mutex
+	pmu     sync.Mutex
 	pending map[int]chan mpvResponse
 	reqSeq  int
 
@@ -34,18 +34,33 @@ type mpvResponse struct {
 	Data      json.RawMessage `json:"data"`
 }
 
-// startMPV 启动 mpv 并等待 IPC socket 就绪。
-func startMPV(ctx context.Context, mpvPath, socket, ao string) (*mpvClient, error) {
+const (
+	// MPV 默认会保留 200ms 软件音频缓冲；Pulse 端还会再建立自己的
+	// 播放队列。暂停与软件音量都发生在这些队列之前，队列越长，用户
+	// 听到控制生效就越晚。这里保留足够的抗抖余量，同时把上游累计
+	// 缓冲压到约 70ms；MusicControl 的 FFmpeg 下游仍有独立安全缓冲。
+	mpvAudioBufferSeconds = "0.05"
+	mpvPulseBufferMS      = "20"
+)
+
+func mpvArgs(socket, ao string) []string {
 	args := []string{
 		"--idle=yes",
 		"--input-ipc-server=" + socket,
 		"--no-terminal",
 		"--really-quiet",
+		"--audio-buffer=" + mpvAudioBufferSeconds,
+		"--pulse-buffer=" + mpvPulseBufferMS,
 	}
 	if ao != "" {
 		args = append(args, "--ao="+ao)
 	}
-	cmd := exec.CommandContext(ctx, mpvPath, args...)
+	return args
+}
+
+// startMPV 启动 mpv 并等待 IPC socket 就绪。
+func startMPV(ctx context.Context, mpvPath, socket, ao string) (*mpvClient, error) {
+	cmd := exec.CommandContext(ctx, mpvPath, mpvArgs(socket, ao)...)
 	cmd.Stdout = os.Stderr
 	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {
@@ -125,6 +140,7 @@ func (m *mpvClient) command(args ...any) (mpvResponse, error) {
 // loadfile 参数布局在 mpv 版本间不兼容：
 //   - 旧版（如 Debian/RPi 0.35）：loadfile <url> <flags> <options>
 //   - 新版（如 0.38+）：loadfile <url> <flags> <index> <options>
+//
 // 首次失败时自动切换布局并缓存偏好。
 func (m *mpvClient) LoadFile(url string, startSec float64) error {
 	if startSec <= 0 {
@@ -237,18 +253,102 @@ func (m *mpvClient) SeekTo(seconds float64) {
 
 // TimePos 返回当前播放位置（毫秒）。文件未加载时返回错误。
 func (m *mpvClient) TimePos() (int64, error) {
-	resp, err := m.command("get_property", "time-pos")
+	sec, err := m.numberProperty("time-pos")
+	if err != nil {
+		return 0, err
+	}
+	return int64(sec * 1000), nil
+}
+
+// AudioPTS 是已经扣除音频驱动待播放队列后的可闻位置估计。与 time-pos
+// 相比，它更适合跨设备同步；属性暂不可用时 PlaybackSample 会稍后重试。
+func (m *mpvClient) AudioPTS() (int64, error) {
+	sec, err := m.numberProperty("audio-pts")
+	if err != nil {
+		return 0, err
+	}
+	return int64(sec * 1000), nil
+}
+
+func (m *mpvClient) numberProperty(name string) (float64, error) {
+	resp, err := m.command("get_property", name)
 	if err != nil {
 		return 0, err
 	}
 	if resp.Error != "success" {
-		return 0, fmt.Errorf("time-pos: %s", resp.Error)
+		return 0, fmt.Errorf("%s: %s", name, resp.Error)
 	}
-	var sec float64
-	if err := json.Unmarshal(resp.Data, &sec); err != nil {
+	var value float64
+	if err := json.Unmarshal(resp.Data, &value); err != nil {
 		return 0, err
 	}
-	return int64(sec * 1000), nil
+	return value, nil
+}
+
+func (m *mpvClient) boolProperty(name string) (bool, error) {
+	resp, err := m.command("get_property", name)
+	if err != nil {
+		return false, err
+	}
+	if resp.Error != "success" {
+		return false, fmt.Errorf("%s: %s", name, resp.Error)
+	}
+	var value bool
+	if err := json.Unmarshal(resp.Data, &value); err != nil {
+		return false, err
+	}
+	return value, nil
+}
+
+// PlaybackSample returns a position only while MPV is safe to sample for
+// drift correction. audio-pts freezes while a seek is landing or the demuxer
+// is buffering; treating that frozen value as clock drift causes seek storms.
+func (m *mpvClient) PlaybackSample() (positionMs int64, settled bool, err error) {
+	seeking, err := m.boolProperty("seeking")
+	if err != nil {
+		return 0, false, err
+	}
+	if seeking {
+		return 0, false, nil
+	}
+	buffering, err := m.boolProperty("paused-for-cache")
+	if err != nil {
+		return 0, false, err
+	}
+	if buffering {
+		return 0, false, nil
+	}
+	positionMs, err = m.AudioPTS()
+	if err != nil {
+		return 0, false, err
+	}
+	return positionMs, true, nil
+}
+
+// ReadyToPlay reports whether MPV has loaded the file and filled the cache
+// needed to leave its buffering pause. The service keeps MPV manually paused
+// while this is polled, so no audio escapes before the server schedules start.
+func (m *mpvClient) ReadyToPlay() (bool, error) {
+	idle, err := m.boolProperty("idle-active")
+	if err != nil || idle {
+		return false, err
+	}
+	seeking, err := m.boolProperty("seeking")
+	if err != nil || seeking {
+		return false, err
+	}
+	buffering, err := m.boolProperty("paused-for-cache")
+	if err != nil || buffering {
+		return false, err
+	}
+	fill, err := m.numberProperty("cache-buffering-state")
+	if err != nil || fill < 100 {
+		return false, err
+	}
+	if _, err := m.TimePos(); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (m *mpvClient) Kill() {

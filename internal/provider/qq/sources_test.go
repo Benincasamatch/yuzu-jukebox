@@ -60,6 +60,48 @@ func TestImportPlaylistBadID(t *testing.T) {
 	}
 }
 
+func TestParseSonglistID(t *testing.T) {
+	tests := []struct {
+		name string
+		ref  string
+		want string
+	}{
+		{name: "bare id", ref: "7843129912", want: "7843129912"},
+		{name: "current web path", ref: "https://y.qq.com/n/ryqq/playlist/7843129912", want: "7843129912"},
+		{name: "legacy web path", ref: "https://y.qq.com/n/yqq/playlist/7843129912.html", want: "7843129912"},
+		{
+			name: "mobile share query ignores hostname and metadata digits",
+			ref:  "https://i2.y.qq.com/n3/other/pages/details/playlist.html?platform=11&appversion=20010508&id=7843129912&ADTAG=qfshare",
+			want: "7843129912",
+		},
+		{name: "disstid query", ref: "https://y.qq.com/playlist?disstid=7843129912", want: "7843129912"},
+		{name: "playlist id query", ref: "qqmusic://qq.com/playlist?playlistId=7843129912", want: "7843129912"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parseSonglistID(tt.ref)
+			if err != nil {
+				t.Fatalf("parseSonglistID() error = %v", err)
+			}
+			if got != tt.want {
+				t.Fatalf("parseSonglistID() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestParseSonglistIDRejectsUnrelatedDigits(t *testing.T) {
+	for _, ref := range []string{
+		"no-digits",
+		"https://i2.y.qq.com/n3/other/pages/details/playlist.html?platform=11&appversion=20010508",
+		"https://example.com/releases/2026/10/02",
+	} {
+		if got, err := parseSonglistID(ref); err == nil {
+			t.Errorf("parseSonglistID(%q) = %q, want error", ref, got)
+		}
+	}
+}
+
 func TestRadioSources(t *testing.T) {
 	p := &Provider{}
 	want := []provider.RadioSource{

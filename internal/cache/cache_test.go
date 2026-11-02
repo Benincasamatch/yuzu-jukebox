@@ -173,3 +173,47 @@ func TestObjectDownloadLimitRejectsDeclaredAndStreamingSizes(t *testing.T) {
 		t.Fatalf("temporary downloads after rejection = %v, err %v", matches, err)
 	}
 }
+
+func TestInterruptedStreamDoesNotKeepDownloadingOrCachePartialFile(t *testing.T) {
+	upstreamClosed := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(upstreamClosed)
+		_, _ = io.WriteString(w, "first")
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	t.Cleanup(upstream.Close)
+
+	root := t.TempDir()
+	st, err := store.Open(filepath.Join(root, "test.db"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	reg := provider.NewRegistry()
+	reg.Register(&objectLimitProvider{baseURL: upstream.URL})
+	dir := filepath.Join(root, "cache")
+	c := New(dir, 1024, 0, st, reg)
+	rc, err := c.OpenStream(context.Background(), provider.TrackRef("limit:partial"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 5)
+	if _, err := io.ReadFull(rc, buf); err != nil {
+		t.Fatal(err)
+	}
+	if err := rc.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-upstreamClosed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("upstream request continued after client closed")
+	}
+	if path := c.Lookup(context.Background(), provider.TrackRef("limit:partial")); path != "" {
+		t.Fatalf("partial download cached at %s", path)
+	}
+	if matches, err := filepath.Glob(filepath.Join(dir, "dl-*")); err != nil || len(matches) != 0 {
+		t.Fatalf("temporary downloads after close = %v, err %v", matches, err)
+	}
+}

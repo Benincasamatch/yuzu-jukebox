@@ -1,0 +1,25 @@
+music.102.yuna.team {
+	tls "/etc/caddy/synced-certs/wildcard.102.yuna.team/fullchain.pem" "/etc/caddy/synced-certs/wildcard.102.yuna.team/privkey.pem"
+
+	encode zstd gzip
+
+	@yuzu_backend path /api/* /stream/* /ws/*
+	handle @yuzu_backend {
+		reverse_proxy 127.0.0.1:8080 {
+			stream_close_delay 5m
+		}
+	}
+
+	handle {
+		root * /home/yuna/yuzu-jukebox/yuzu-jukebox-webui/dist
+		try_files {path} /index.html
+
+		@immutable path /assets/*
+		header @immutable Cache-Control "public, max-age=31536000, immutable"
+
+		@runtime_config path /config.js /index.html
+		header @runtime_config Cache-Control "no-cache"
+
+		file_server
+	}
+}

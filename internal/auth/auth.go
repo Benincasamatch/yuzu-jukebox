@@ -39,7 +39,7 @@ type Identity struct {
 	ID                   string   `json:"id"`
 	Name                 string   `json:"name"`
 	Avatar               string   `json:"avatar,omitempty"` // OIDC picture claim；仅 OIDC 身份可能有
-	Kind                 string   `json:"kind"`             // guest | password | oidc | player
+	Kind                 string   `json:"kind"`             // guest | password | oidc | unified | player
 	Roles                []string `json:"roles"`
 	OIDCSubject          string   `json:"-"`
 	IntegrationID        string   `json:"-"`
@@ -155,9 +155,13 @@ func NewManager(adminPassword string, st *store.Store, options ...ManagerOption)
 				ScopeID:       r.ScopeID,
 			}
 			expiresAt := time.UnixMilli(r.ExpiresAt)
+			renewalTTL := m.sessionTTL
+			if r.RenewalTTLMS > 0 {
+				renewalTTL = time.Duration(r.RenewalTTLMS) * time.Millisecond
+			}
 			m.sessions[r.Token] = session{
 				identity: id, source: source, expiresAt: expiresAt,
-				persistedExpiresAt: expiresAt, renewalTTL: m.sessionTTL,
+				persistedExpiresAt: expiresAt, renewalTTL: renewalTTL,
 			}
 			previous, ok := legacyPrincipals[id.ID]
 			if !ok || r.ExpiresAt > previous.expiresAt {
@@ -352,7 +356,7 @@ func (m *Manager) issueSession(
 		if err != nil {
 			return "", 0, err
 		}
-		if err := m.st.SaveSessionWithActorSource(
+		if err := m.st.SaveSessionWithActorSourceTTL(
 			context.Background(),
 			tokenDigest,
 			string(data),
@@ -363,6 +367,7 @@ func (m *Manager) issueSession(
 				ScopeID:       source.ScopeID,
 			},
 			expiresAtMS,
+			ttl.Milliseconds(),
 		); err != nil {
 			return "", 0, err
 		}
@@ -419,7 +424,10 @@ func (m *Manager) PruneExpired(ctx context.Context, now time.Time) error {
 	if m.st == nil {
 		return nil
 	}
-	return m.st.PruneSessions(ctx, now.UnixMilli())
+	if err := m.st.PruneSessions(ctx, now.UnixMilli()); err != nil {
+		return err
+	}
+	return m.st.PruneStreamTickets(ctx, now.UnixMilli())
 }
 
 // Session 按 token 取身份。普通会话认证成功后滑动续期；Integration actor
@@ -427,6 +435,47 @@ func (m *Manager) PruneExpired(ctx context.Context, now time.Time) error {
 func (m *Manager) Session(token string) (Identity, error) {
 	tokenDigest := sessionTokenDigest(token)
 	now := time.Now()
+	if m.st != nil {
+		row, err := m.st.GetSession(context.Background(), tokenDigest, now.UnixMilli())
+		if errors.Is(err, sql.ErrNoRows) {
+			m.mu.Lock()
+			delete(m.sessions, tokenDigest)
+			m.mu.Unlock()
+			return Identity{}, ErrSessionNotFound
+		}
+		if err != nil {
+			return Identity{}, err
+		}
+		renewalTTL := m.sessionTTL
+		if row.RenewalTTLMS > 0 {
+			renewalTTL = time.Duration(row.RenewalTTLMS) * time.Millisecond
+		}
+		source := IntegrationSessionSource{
+			IntegrationID: row.IntegrationID, AdapterID: row.AdapterID,
+			ScopeType: row.ScopeType, ScopeID: row.ScopeID,
+		}
+		persistedExpiry := time.UnixMilli(row.ExpiresAt)
+		m.mu.Lock()
+		current, ok := m.sessions[tokenDigest]
+		id := current.identity
+		if !ok || id.ID == "" {
+			if json.Unmarshal([]byte(row.IdentityJSON), &id) != nil || id.ID == "" {
+				m.mu.Unlock()
+				return Identity{}, ErrSessionNotFound
+			}
+		}
+		if !ok || current.expiresAt.Before(persistedExpiry) {
+			current = session{
+				identity: id, source: source, expiresAt: persistedExpiry,
+				persistedExpiresAt: persistedExpiry, renewalTTL: renewalTTL,
+			}
+		} else {
+			current.identity, current.source = id, source
+			current.persistedExpiresAt, current.renewalTTL = persistedExpiry, renewalTTL
+		}
+		m.sessions[tokenDigest] = current
+		m.mu.Unlock()
+	}
 	m.mu.Lock()
 	s, ok := m.sessions[tokenDigest]
 	if ok && !now.Before(s.expiresAt) {
@@ -497,8 +546,9 @@ func (m *Manager) renewSession(tokenDigest string, now time.Time) {
 	if newExpiry.After(current.expiresAt) {
 		current.expiresAt = newExpiry
 	}
+	persistThreshold := min(sessionExpiryPersistThreshold, current.renewalTTL/4)
 	if m.st != nil &&
-		current.expiresAt.Sub(current.persistedExpiresAt) > sessionExpiryPersistThreshold {
+		current.expiresAt.Sub(current.persistedExpiresAt) > persistThreshold {
 		previousPersistedExpiry = current.persistedExpiresAt
 		current.persistedExpiresAt = current.expiresAt
 		newExpiry = current.expiresAt
@@ -529,6 +579,15 @@ func (m *Manager) renewSession(tokenDigest string, now time.Time) {
 // 票据在 TTL 内可复用——客户端的 Range 请求与断线重试都依赖同一 URL。
 func (m *Manager) IssueTicket(identityID, trackRef string) string {
 	token := randHex(16)
+	if m.st != nil {
+		if err := m.st.SaveStreamTicket(
+			context.Background(), sessionTokenDigest(token), trackRef, identityID,
+			time.Now().Add(m.ticketTTL).UnixMilli(),
+		); err != nil {
+			return ""
+		}
+		return token
+	}
 	m.mu.Lock()
 	m.tickets[token] = ticket{
 		trackRef:   trackRef,
@@ -541,6 +600,13 @@ func (m *Manager) IssueTicket(identityID, trackRef string) string {
 
 // ValidateTicket 校验票据与曲目匹配。
 func (m *Manager) ValidateTicket(token, trackRef string) error {
+	if m.st != nil {
+		valid, err := m.st.HasStreamTicket(context.Background(), sessionTokenDigest(token), trackRef, time.Now().UnixMilli())
+		if err != nil || !valid {
+			return ErrTicketInvalid
+		}
+		return nil
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	t, ok := m.tickets[token]
@@ -552,6 +618,10 @@ func (m *Manager) ValidateTicket(token, trackRef string) error {
 
 // RevokeTrack 使某曲目的所有票据失效（曲目播完时调用）。
 func (m *Manager) RevokeTrack(trackRef string) {
+	if m.st != nil {
+		_ = m.st.DeleteStreamTicketsForTrack(context.Background(), trackRef)
+		return
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for k, t := range m.tickets {

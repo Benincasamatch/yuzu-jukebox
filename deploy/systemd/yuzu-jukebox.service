@@ -1,0 +1,31 @@
+[Unit]
+Description=Yuzu Jukebox server
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=yuna
+Group=yuna
+WorkingDirectory=/home/yuna/yuzu-jukebox/yuzu-jukebox-server
+ExecStart=/home/yuna/yuzu-jukebox/yuzu-jukebox-server/bin/yuzu-server -config /home/yuna/yuzu-jukebox/yuzu-jukebox-server/config.json
+Restart=on-failure
+RestartSec=3s
+UMask=0077
+LimitNOFILE=65536
+
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/yuna/yuzu-jukebox/yuzu-jukebox-server/data
+ReadWritePaths=/home/yuna/yuzu-jukebox/yuzu-jukebox-server/config.json
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+LockPersonality=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

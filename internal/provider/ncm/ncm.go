@@ -295,8 +295,14 @@ func (p *Provider) QRLoginPoll(ctx context.Context, key string) (string, string,
 		Message string `json:"message"`
 		Cookie  string `json:"cookie"`
 	}
-	if err := p.get(ctx, "/login/qr/check",
-		url.Values{"key": {key}, "timestamp": {ts}, "noCookie": {"true"}}, "", &resp); err != nil {
+	// QR 状态码为 800–803，而非普通接口的成功码 200。
+	// 只校验 HTTP 状态，将业务状态留给下方 switch 处理。
+	body, err := p.doGet(ctx, p.client, "/login/qr/check",
+		url.Values{"key": {key}, "timestamp": {ts}, "noCookie": {"true"}}, "")
+	if err != nil {
+		return "", "", err
+	}
+	if err := json.Unmarshal(body, &resp); err != nil {
 		return "", "", err
 	}
 	switch resp.Code {
@@ -356,11 +362,11 @@ func (p *Provider) Search(ctx context.Context, query string, limit, offset int) 
 		Code   int `json:"code"`
 		Result struct {
 			Songs []struct {
-				ID       int64  `json:"id"`
-				Name     string `json:"name"`
-				Duration int64  `json:"duration"`
-				Al       ncmAl  `json:"al"`
-				Artists []ncmArtist `json:"artists"`
+				ID       int64       `json:"id"`
+				Name     string      `json:"name"`
+				Duration int64       `json:"duration"`
+				Al       ncmAl       `json:"al"`
+				Artists  []ncmArtist `json:"artists"`
 			} `json:"songs"`
 		} `json:"result"`
 	}

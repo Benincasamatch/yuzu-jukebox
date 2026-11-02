@@ -96,11 +96,19 @@ type Playback struct {
 	UpdatedAt  int64       `json:"updated_at"`
 	Playing    bool        `json:"playing"`
 	Rate       float64     `json:"rate"`
+	// Preparing 表示当前曲目已下发给渲染端预载，但房间时间线尚未起跑。
+	// 支持同步起播的 headless Player 就绪或超时后，服务端会再广播一次
+	// Playing=true、Preparing=false 且带负 position_ms 的统一起播状态。
+	Preparing bool `json:"preparing,omitempty"`
 }
 
 // DefaultStartLeadMs 默认起播提前量。取值覆盖典型的「WS 投递 + HTTP 首字节 +
 // demux + 音频设备灌注」链路：低于此值仍会吃掉头部，高于此值曲间静默开始可闻。
 const DefaultStartLeadMs = 600
+
+// PlayerReadyTimeout 是同步起播屏障等待 headless Player 预载完成的上限。
+// 超时后房间仍按 start_lead_ms 放行，避免故障播放器无限阻塞整个房间。
+const PlayerReadyTimeout = 2 * time.Second
 
 // NowPlayingSummary 是大厅目录可公开的当前播放裁剪信息。
 // 它不含 track_ref、requested_by 或按身份签发的 stream_url。
@@ -160,6 +168,8 @@ const (
 	actSeek
 	actSkip
 	actTimerEnd
+	actPlayerReady
+	actPlayerReadyTimeout
 	actUnplayable // 预检失败：当前曲目无可播地址，自动跳过
 	actRadioPlay
 	actRadioStop
@@ -174,11 +184,12 @@ type action struct {
 	actor     auth.Identity
 	entry     QueueEntry
 	entries   []QueueEntry // 批量入队（actAdd；非空时优先于 entry）
-	entryID   string
+	entryID   string       // 队列操作条目；actPlayerReady 时用于同曲复播竞态保护
 	removeAny bool
 	toIndex   int
 	posMs     int64
 	timerID   uint64
+	clientID  string // actPlayerReady：上报 ready 的房间连接
 	ref       string // actUnplayable：预检失败的 track_ref
 	// radio
 	source           string
@@ -338,6 +349,26 @@ func (r *Room) Leave(c ClientConn) {
 	}
 }
 
+// PlayerReady 由已加入本房间、声明同步起播能力的 headless Player 调用。
+// 这是 fire-and-forget 通知；过期 entry_id、重复通知和非屏障连接都会被忽略。
+func (r *Room) PlayerReady(c ClientConn, entryID string) {
+	select {
+	case r.inbound <- action{kind: actPlayerReady, client: c, clientID: c.ID(), entryID: entryID}:
+	case <-r.done:
+	}
+}
+
+// playbackStartBarrier 是 ClientConn 的可选能力，避免扩大全部连接实现的接口。
+// wsapi 仅对 player.hello 声明 sync_start 的连接返回 true。
+type playbackStartBarrier interface {
+	PlaybackStartBarrier() bool
+}
+
+func waitsForPlaybackStart(c ClientConn) bool {
+	barrier, ok := c.(playbackStartBarrier)
+	return ok && barrier.PlaybackStartBarrier()
+}
+
 // AddFor 带策略校验的点歌：队列总上限与按身份（kind/role）的待播上限
 // 在 actor 内检查，与队列状态读取天然串行。电台补充不经过此路径。
 func (r *Room) AddFor(id auth.Identity, e QueueEntry) error {
@@ -458,6 +489,10 @@ func (r *Room) Run(ctx context.Context) {
 
 	var timer *time.Timer
 	var timerSeq uint64 // 防止过期 timer 回调在新状态上触发
+	var readyTimer *time.Timer
+	var readyTimerSeq uint64
+	var readyEntryID string
+	readyWaiters := map[string]struct{}{}
 
 	nowMs := func() int64 { return time.Now().UnixMilli() }
 
@@ -660,6 +695,67 @@ func (r *Room) Run(ctx context.Context) {
 	playbackMsg := func(c ClientConn) any {
 		return map[string]any{"type": "playback.changed", "data": playbackSnapshot(c.Identity(), true)}
 	}
+	var scheduleEnd func()
+
+	// cancelReadyBarrier 作废当前曲目的就绪屏障。readyTimerSeq 递增使已经
+	// 入队的旧 timeout action 也无法误启动后续曲目。
+	cancelReadyBarrier := func() {
+		if readyTimer != nil {
+			readyTimer.Stop()
+			readyTimer = nil
+		}
+		readyTimerSeq++
+		readyEntryID = ""
+		clear(readyWaiters)
+	}
+
+	// releaseReadyBarrier 把预载态切为统一的未来起播时刻。网页与 Player
+	// 都已经拿到媒体 URL；负 position 窗口只承担最后一次 WS 投递与定时开声。
+	releaseReadyBarrier := func() {
+		if playback == nil || playback.Current == nil || !playback.Preparing ||
+			playback.Current.EntryID != readyEntryID {
+			cancelReadyBarrier()
+			return
+		}
+		if readyTimer != nil {
+			readyTimer.Stop()
+			readyTimer = nil
+		}
+		readyEntryID = ""
+		clear(readyWaiters)
+		now := nowMs()
+		playback.Preparing = false
+		playback.PositionMs = -policy.startLeadMs()
+		playback.UpdatedAt = now
+		playback.Playing = true
+		scheduleEnd()
+		broadcast(InterestPlayback, playbackMsg)
+	}
+
+	// armReadyBarrier 返回是否进入了预载等待态。只有当前已在线、已加入
+	// Room 且显式声明 sync_start 的 Player 会阻塞起播；旧客户端完全沿用旧路径。
+	armReadyBarrier := func(entryID string) bool {
+		clear(readyWaiters)
+		for id, c := range clients {
+			if waitsForPlaybackStart(c) {
+				readyWaiters[id] = struct{}{}
+			}
+		}
+		if len(readyWaiters) == 0 {
+			readyEntryID = ""
+			return false
+		}
+		readyTimerSeq++
+		seq := readyTimerSeq
+		readyEntryID = entryID
+		readyTimer = time.AfterFunc(PlayerReadyTimeout, func() {
+			select {
+			case r.inbound <- action{kind: actPlayerReadyTimeout, timerID: seq, entryID: entryID}:
+			case <-r.done:
+			}
+		})
+		return true
+	}
 
 	listenersMsg := func() any {
 		return map[string]any{
@@ -733,7 +829,7 @@ func (r *Room) Run(ctx context.Context) {
 	}
 
 	// scheduleEnd 按剩余时长设置自然结束 timer
-	scheduleEnd := func() {
+	scheduleEnd = func() {
 		if timer != nil {
 			timer.Stop()
 			timer = nil
@@ -833,7 +929,7 @@ func (r *Room) Run(ctx context.Context) {
 	// 客户端用它装载解码，到 position 0 时同时开声。没有这段窗口时，
 	// 客户端装载完成时房间已经走过几百毫秒，只能 seek 过去——头部固定丢失。
 	advanceReady := func(reason string) error {
-
+		cancelReadyBarrier()
 		now := nowMs()
 		if len(queue) == 0 {
 			// 先清掉游标再记历史：落库失败时房间状态保持不变。
@@ -889,9 +985,7 @@ func (r *Room) Run(ctx context.Context) {
 			return nil
 		}
 
-		playback = &Playback{
-			Current: &next, PositionMs: -policy.startLeadMs(), UpdatedAt: now, Playing: true, Rate: 1.0,
-		}
+		playback = &Playback{Current: &next, UpdatedAt: now, Rate: 1.0}
 		// 物理层质量信息：已缓存则立即可知（Resolve 已发生）
 		if row, err := r.st.GetCacheRow(ctx, next.TrackRef); err == nil {
 			next.SizeBytes = row.SizeBytes
@@ -904,11 +998,18 @@ func (r *Room) Run(ctx context.Context) {
 		// 当前曲目就位：异步预检可播性（已缓存直接放行；Resolve 失败——
 		// 如 qq 无凭据的 104003——回报 actor 自动跳过，不卡到时长耗尽）。
 		go r.preflightCurrent(provider.TrackRef(next.TrackRef))
-		// queue 此刻已不含当前曲目，队首就是下一首：提前把它拉进本地缓存。
 		if len(queue) > 0 {
 			go r.cache.Prefetch(provider.TrackRef(queue[0].TrackRef))
 		}
-		scheduleEnd()
+		if armReadyBarrier(next.EntryID) {
+			playback.Preparing = true
+			playback.PositionMs = 0
+			playback.Playing = false
+		} else {
+			playback.PositionMs = -policy.startLeadMs()
+			playback.Playing = true
+			scheduleEnd()
+		}
 		broadcast(InterestPlayback, playbackMsg)
 		return nil
 	}
@@ -942,15 +1043,19 @@ func (r *Room) Run(ctx context.Context) {
 	switch {
 	case resumed != nil && resumed.DurationMs > 0:
 		now := nowMs()
-		playback = &Playback{
-			Current: resumed, PositionMs: -policy.startLeadMs(), UpdatedAt: now, Playing: true, Rate: 1.0,
+		playback = &Playback{Current: resumed, UpdatedAt: now, Rate: 1.0}
+		if armReadyBarrier(resumed.EntryID) {
+			playback.Preparing = true
+		} else {
+			playback.PositionMs = -policy.startLeadMs()
+			playback.Playing = true
+			scheduleEnd()
 		}
 		go r.preflightCurrent(provider.TrackRef(resumed.TrackRef))
 		go r.cache.Prefetch(provider.TrackRef(resumed.TrackRef))
 		if len(queue) > 0 {
 			go r.cache.Prefetch(provider.TrackRef(queue[0].TrackRef))
 		}
-		scheduleEnd()
 		broadcast(InterestPlayback, playbackMsg)
 	case resumed != nil || len(queue) > 0:
 		if err := advance("resume-after-restart"); err != nil {
@@ -1048,6 +1153,9 @@ func (r *Room) Run(ctx context.Context) {
 					completePendingStart()
 					break
 				}
+				if start == 0 && playback != nil && playback.Current != nil {
+					go r.cache.Prefetch(provider.TrackRef(queue[0].TrackRef))
+				}
 			}
 			if exhausted {
 				stopRadio()
@@ -1059,6 +1167,11 @@ func (r *Room) Run(ctx context.Context) {
 			switch a.kind {
 			case actJoin:
 				clients[a.client.ID()] = a.client
+				// 重连/晚加入发生在预载窗口时，也纳入同一个固定截止时间；
+				// 不会重置 timer，避免反复连接把房间永久卡住。
+				if playback != nil && playback.Preparing && waitsForPlaybackStart(a.client) {
+					readyWaiters[a.client.ID()] = struct{}{}
+				}
 				// 按连接声明的 interest 推入房快照。
 				// Headless Player 通常只订 InterestPlayback（含专属 stream ticket）。
 				interest := a.client.Interests()
@@ -1091,6 +1204,12 @@ func (r *Room) Run(ctx context.Context) {
 			case actLeave:
 				wasListener := a.client.Interests().Has(InterestListeners)
 				delete(clients, a.client.ID())
+				if playback != nil && playback.Preparing {
+					delete(readyWaiters, a.client.ID())
+					if len(readyWaiters) == 0 {
+						releaseReadyBarrier()
+					}
+				}
 				if wasListener {
 					broadcast(InterestListeners, func(ClientConn) any { return listenersMsg() })
 				}
@@ -1118,7 +1237,6 @@ func (r *Room) Run(ctx context.Context) {
 						break
 					}
 				}
-				wasEmpty := len(queue) == 0
 				firstAdded := len(queue)
 				next := make([]QueueEntry, firstAdded+n)
 				copy(next, queue)
@@ -1137,8 +1255,7 @@ func (r *Room) Run(ctx context.Context) {
 					if err := advance(""); err != nil {
 						log.Printf("room %s: auto-advance after add: %v", r.ID, err)
 					}
-				} else if wasEmpty {
-					// 追加前队列为空：新条目即队首候补，预热缓存
+				} else if firstAdded == 0 {
 					go r.cache.Prefetch(provider.TrackRef(queue[0].TrackRef))
 				}
 				a.result <- nil
@@ -1215,7 +1332,7 @@ func (r *Room) Run(ctx context.Context) {
 				a.result <- nil
 
 			case actResume:
-				if playback == nil || playback.Current == nil || playback.Playing {
+				if playback == nil || playback.Current == nil || playback.Playing || playback.Preparing {
 					a.result <- ErrNoPlayback
 					break
 				}
@@ -1252,6 +1369,30 @@ func (r *Room) Run(ctx context.Context) {
 				}
 				if err := advance("finished"); err != nil {
 					log.Printf("room %s: timer advance: %v", r.ID, err)
+				}
+
+			case actPlayerReady:
+				if playback == nil || playback.Current == nil || !playback.Preparing ||
+					playback.Current.EntryID != a.entryID || readyEntryID != a.entryID {
+					break
+				}
+				if joined := clients[a.clientID]; joined != a.client {
+					break
+				}
+				if _, waiting := readyWaiters[a.clientID]; !waiting {
+					break
+				}
+				delete(readyWaiters, a.clientID)
+				if len(readyWaiters) == 0 {
+					releaseReadyBarrier()
+				}
+
+			case actPlayerReadyTimeout:
+				if a.timerID == readyTimerSeq && playback != nil && playback.Preparing &&
+					readyEntryID == a.entryID {
+					log.Printf("room %s: player ready timeout for %s; starting with %d player(s) pending",
+						r.ID, a.entryID, len(readyWaiters))
+					releaseReadyBarrier()
 				}
 
 			case actUnplayable:
