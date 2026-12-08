@@ -125,6 +125,31 @@ GC 永远收不到目标，容量压力会反复出现。
 - `cache.max_object_bytes`：限制单个远端对象的下载与临时文件大小；设为 `0`
   可显式关闭该限制。它独立于控制缓存总容量的 `cache_max_bytes`。
 
+### 跨域客户端（CORS）
+
+WebUI 同源访问不经过 CORS；浏览器中的第三方客户端才是真正的跨域请求，必须把
+它的 origin 逐条写进 `cors.allowed_origins`（默认 `["*"]` 表示全放行）：
+
+```json
+{
+  "cors": {
+    "enabled": true,
+    "allowed_origins": ["https://localhost", "https://orahako.welain.com"],
+    "allow_credentials": false
+  }
+}
+```
+
+`https://localhost` 供 App 内置 WebView 使用；`https://orahako.welain.com` 供
+Orahako Web 端插件使用（插件以 `transport: "direct"` 直连服务端）。漏列时服务端
+不返回 `Access-Control-Allow-Origin`，浏览器丢弃响应体且不抛可读错误，客户端通常
+只表现为对应功能静默缺失（例如管理页没有 OIDC 登录入口）。排查：
+
+```bash
+curl -s -D- -o /dev/null -H 'Origin: https://orahako.welain.com' \
+  https://music.example.com/api/v1/auth/oidc/config | grep -i access-control-allow-origin
+```
+
 ## 进程管理（systemd 示例）
 
 ```ini
