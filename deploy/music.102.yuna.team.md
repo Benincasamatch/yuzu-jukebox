@@ -20,11 +20,22 @@
   },
   "cors": {
     "enabled": true,
-    "allowed_origins": ["https://localhost", "https://music.102.yuna.team"],
+    "allowed_origins": [
+      "https://localhost",
+      "https://orahako.welain.com",
+      "https://music.102.yuna.team"
+    ],
     "allow_credentials": false
   }
 }
 ```
+
+`allowed_origins` 要把每个浏览器端消费者的 origin 逐条列出：`https://localhost`
+对应 App 内置 WebView，`https://orahako.welain.com` 对应 Orahako Web 端插件
+（插件以 `transport: "direct"` 直连服务端）。漏列的 origin 拿不到
+`Access-Control-Allow-Origin`，浏览器会直接丢弃响应，插件侧表现为对应功能
+静默缺失（例如管理页没有「外部账号登录（OIDC）」入口），而服务端日志里可能
+什么都看不到——排查时先带 `Origin` 头请求一次确认响应头。
 
 只替换对应配置块，保留其余 provider、数据库与密钥配置。更新服务端二进制并重启后，
 `GET /api/v1/auth/unified/config` 应返回 `browser_login: true`；安卓端两种登录
